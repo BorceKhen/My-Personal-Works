@@ -106,8 +106,8 @@ fun WordToPdfScreen(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 DocumentPageFormatMode.entries.forEach { modeOpt ->
                     val dynamicBadge = if (modeOpt == DocumentPageFormatMode.KEEP_ORIGINAL) {
-                        state.docxToPdfInfo?.originalGeometry?.let { "${it.widthPt} × ${it.heightPt} pt" }
-                            ?: "Match .docx Size & Margin"
+                        state.docxToPdfInfo?.originalGeometry?.summaryBadge()
+                            ?: "Follow Imported .docx Size & Margin"
                     } else {
                         modeOpt.badge
                     }

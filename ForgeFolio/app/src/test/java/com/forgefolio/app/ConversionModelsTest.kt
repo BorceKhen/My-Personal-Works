@@ -125,5 +125,9 @@ class ConversionModelsTest {
         assertEquals(62f, inferred.marginRightPt, 0.1f)
         assertEquals(60f, inferred.marginTopPt, 0.1f)
         assertEquals(62f, inferred.marginBottomPt, 0.1f)
+
+        assertEquals(595.27f, DocumentGeometryMath.parseOoxmlMeasureToPt("210mm")!!, 0.2f)
+        assertEquals(72f, DocumentGeometryMath.parseOoxmlMeasureToPt("1in")!!, 0.05f)
+        assertEquals(54f, DocumentGeometryMath.parseOoxmlMeasureToPt("1080.0")!!, 0.05f)
     }
 }

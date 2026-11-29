@@ -33,6 +33,7 @@ import com.tom_roush.pdfbox.text.TextPosition
 import kotlinx.coroutines.ensureActive
 import org.apache.poi.util.Units
 import org.apache.poi.xwpf.usermodel.BodyElementType
+import org.apache.poi.xwpf.usermodel.IBodyElement
 import org.apache.poi.xwpf.usermodel.ParagraphAlignment
 import org.apache.poi.xwpf.usermodel.XWPFDocument
 import org.apache.poi.xwpf.usermodel.XWPFParagraph
@@ -57,7 +58,7 @@ class WordConversionRepository(private val context: Context) {
             XWPFDocument(stream).use { doc ->
                 paraCount = doc.paragraphs.size
                 tableCount = doc.tables.size
-                geometry = extractDocxGeometry(doc)
+                geometry = extractFirstDocxGeometry(doc)
             }
         } ?: error("Unable to open Word (.docx) file.")
 
@@ -86,8 +87,11 @@ class WordConversionRepository(private val context: Context) {
         try {
             context.contentResolver.openInputStream(docxInfo.uri)?.use { input ->
                 XWPFDocument(input).use { xwpf ->
-                    val geom = if (formatMode == DocumentPageFormatMode.KEEP_ORIGINAL) {
-                        extractDocxGeometry(xwpf)
+                    val elements = xwpf.bodyElements
+                    val sectionList = collectDocxSections(xwpf, elements)
+
+                    var activeGeom = if (formatMode == DocumentPageFormatMode.KEEP_ORIGINAL) {
+                        sectionList.firstOrNull() ?: extractFirstDocxGeometry(xwpf)
                     } else {
                         val safePaper = if (paperPreset == PaperSizePreset.FIT_TO_IMAGE) {
                             PaperSizePreset.SHORT_BOND
@@ -107,29 +111,26 @@ class WordConversionRepository(private val context: Context) {
                     }
 
                     geometryLabel = if (formatMode == DocumentPageFormatMode.KEEP_ORIGINAL) {
-                        "Original (${geom.summaryBadge()})"
+                        "Original (${activeGeom.summaryBadge()})"
                     } else {
                         "${paperPreset.label} (${marginPreset.label})"
                     }
 
-                    val pageW = geom.widthPt
-                    val pageH = geom.heightPt
-                    val marginLeft = geom.marginLeftPt
-                    val marginTop = geom.marginTopPt
-                    val marginRight = geom.marginRightPt
-                    val marginBottom = geom.marginBottomPt
-                    val contentW = (pageW - marginLeft - marginRight).toInt().coerceAtLeast(72)
-                    val bottomY = pageH - marginBottom
+                    val docDefaultFontPt = runCatching {
+                        xwpf.styles?.defaultRunStyle?.fontSize?.takeIf { it in 6..72 }
+                    }.getOrNull() ?: 11
 
                     pageIndex = 1
-                    var currentPage = pdfDoc.startPage(PdfDocument.PageInfo.Builder(pageW, pageH, pageIndex).create())
+                    var currentPage = pdfDoc.startPage(
+                        PdfDocument.PageInfo.Builder(activeGeom.widthPt, activeGeom.heightPt, pageIndex).create()
+                    )
                     var canvas = currentPage.canvas
                     canvas.drawColor(Color.WHITE)
-                    var cursorY = marginTop
+                    var cursorY = activeGeom.marginTopPt
 
                     val basePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                         color = Color.parseColor("#18181B")
-                        textSize = 11f
+                        textSize = docDefaultFontPt.toFloat()
                         typeface = Typeface.SERIF
                     }
                     val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -138,17 +139,24 @@ class WordConversionRepository(private val context: Context) {
                         strokeWidth = 0.8f
                     }
 
-                    fun startNewPage() {
+                    fun contentWidth() = (activeGeom.widthPt - activeGeom.marginLeftPt - activeGeom.marginRightPt)
+                        .toInt().coerceAtLeast(72)
+                    fun bottomLimit() = activeGeom.heightPt - activeGeom.marginBottomPt
+
+                    fun startNewPage(nextGeom: PageGeometrySpec = activeGeom) {
                         pdfDoc.finishPage(currentPage)
+                        activeGeom = nextGeom
                         pageIndex++
-                        currentPage = pdfDoc.startPage(PdfDocument.PageInfo.Builder(pageW, pageH, pageIndex).create())
+                        currentPage = pdfDoc.startPage(
+                            PdfDocument.PageInfo.Builder(activeGeom.widthPt, activeGeom.heightPt, pageIndex).create()
+                        )
                         canvas = currentPage.canvas
                         canvas.drawColor(Color.WHITE)
-                        cursorY = marginTop
+                        cursorY = activeGeom.marginTopPt
                     }
 
-                    val elements = xwpf.bodyElements
                     val total = elements.size.coerceAtLeast(1)
+                    var currentSectionIdx = 0
 
                     elements.forEachIndexed { idx, element ->
                         coroutineContext.ensureActive()
@@ -161,7 +169,7 @@ class WordConversionRepository(private val context: Context) {
                         when (element.elementType) {
                             BodyElementType.PARAGRAPH -> {
                                 val para = element as XWPFParagraph
-                                val spannable = buildParagraphSpannable(para)
+                                val spannable = buildParagraphSpannable(para, docDefaultFontPt)
 
                                 val extraBefore = if (formatMode == DocumentPageFormatMode.KEEP_ORIGINAL && para.spacingBefore > 0) {
                                     (para.spacingBefore / 20f).coerceIn(0f, 36f)
@@ -173,60 +181,69 @@ class WordConversionRepository(private val context: Context) {
                                 } else {
                                     6f
                                 }
+                                val cW = contentWidth()
                                 val leftIndent = if (formatMode == DocumentPageFormatMode.KEEP_ORIGINAL && para.indentationLeft > 0) {
-                                    (para.indentationLeft / 20f).coerceIn(0f, contentW * 0.45f)
+                                    (para.indentationLeft / 20f).coerceIn(0f, cW * 0.45f)
                                 } else {
                                     0f
                                 }
 
-                                if (spannable.isEmpty()) {
-                                    cursorY += 10f
-                                    if (cursorY > bottomY) startNewPage()
-                                    return@forEachIndexed
-                                }
-
-                                cursorY += extraBefore
-                                val paraContentW = (contentW - leftIndent.toInt()).coerceAtLeast(48)
-                                val alignment = when (para.alignment) {
-                                    ParagraphAlignment.CENTER -> Layout.Alignment.ALIGN_CENTER
-                                    ParagraphAlignment.RIGHT -> Layout.Alignment.ALIGN_OPPOSITE
-                                    else -> Layout.Alignment.ALIGN_NORMAL
-                                }
-                                val layout = StaticLayout.Builder.obtain(
-                                    spannable,
-                                    0,
-                                    spannable.length,
-                                    basePaint,
-                                    paraContentW
-                                )
-                                    .setAlignment(alignment)
-                                    .setLineSpacing(2f, 1.15f)
-                                    .setIncludePad(false)
-                                    .build()
-
-                                for (line in 0 until layout.lineCount) {
-                                    val lineTop = layout.getLineTop(line)
-                                    val lineBottom = layout.getLineBottom(line)
-                                    val lineHeight = (lineBottom - lineTop).toFloat()
-                                    if (cursorY + lineHeight > bottomY) {
-                                        startNewPage()
+                                if (spannable.isNotEmpty()) {
+                                    cursorY += extraBefore
+                                    val paraContentW = (cW - leftIndent.toInt()).coerceAtLeast(48)
+                                    val alignment = when (para.alignment) {
+                                        ParagraphAlignment.CENTER -> Layout.Alignment.ALIGN_CENTER
+                                        ParagraphAlignment.RIGHT -> Layout.Alignment.ALIGN_OPPOSITE
+                                        else -> Layout.Alignment.ALIGN_NORMAL
                                     }
-                                    canvas.save()
-                                    canvas.translate(marginLeft + leftIndent, cursorY - lineTop)
-                                    canvas.clipRect(0, lineTop, paraContentW, lineBottom)
-                                    layout.draw(canvas)
-                                    canvas.restore()
-                                    cursorY += lineHeight
+                                    val layout = StaticLayout.Builder.obtain(
+                                        spannable,
+                                        0,
+                                        spannable.length,
+                                        basePaint,
+                                        paraContentW
+                                    )
+                                        .setAlignment(alignment)
+                                        .setLineSpacing(2f, 1.15f)
+                                        .setIncludePad(false)
+                                        .build()
+
+                                    for (line in 0 until layout.lineCount) {
+                                        val lineTop = layout.getLineTop(line)
+                                        val lineBottom = layout.getLineBottom(line)
+                                        val lineHeight = (lineBottom - lineTop).toFloat()
+                                        if (cursorY + lineHeight > bottomLimit()) {
+                                            startNewPage()
+                                        }
+                                        canvas.save()
+                                        canvas.translate(activeGeom.marginLeftPt + leftIndent, cursorY - lineTop)
+                                        canvas.clipRect(0, lineTop, paraContentW, lineBottom)
+                                        layout.draw(canvas)
+                                        canvas.restore()
+                                        cursorY += lineHeight
+                                    }
+                                    cursorY += extraAfter
+                                } else {
+                                    cursorY += 10f
+                                    if (cursorY > bottomLimit()) startNewPage()
                                 }
-                                cursorY += extraAfter
+
+                                // If this paragraph ended a .docx section, advance to the next section's original geometry
+                                val paraHasSectPr = para.ctp?.pPr?.isSetSectPr == true
+                                if (formatMode == DocumentPageFormatMode.KEEP_ORIGINAL && paraHasSectPr && idx < elements.lastIndex) {
+                                    currentSectionIdx++
+                                    val nextGeom = sectionList.getOrNull(currentSectionIdx) ?: activeGeom
+                                    startNewPage(nextGeom)
+                                }
                             }
 
                             BodyElementType.TABLE -> {
                                 val table = element as XWPFTable
+                                val cW = contentWidth()
                                 for (row in table.rows) {
                                     val cells = row.tableCells
                                     if (cells.isEmpty()) continue
-                                    val colW = (contentW / cells.size).coerceAtLeast(36)
+                                    val colW = (cW / cells.size).coerceAtLeast(36)
                                     val cellPadding = 6f
                                     val cellLayouts = cells.map { cell ->
                                         val txt = cell.text ?: ""
@@ -239,11 +256,11 @@ class WordConversionRepository(private val context: Context) {
                                         ).build()
                                     }
                                     val rowHeight = (cellLayouts.maxOfOrNull { it.height } ?: 14) + cellPadding * 2
-                                    if (cursorY + rowHeight > bottomY) {
+                                    if (cursorY + rowHeight > bottomLimit()) {
                                         startNewPage()
                                     }
                                     cells.forEachIndexed { colIdx, _ ->
-                                        val cellLeft = marginLeft + colIdx * colW
+                                        val cellLeft = activeGeom.marginLeftPt + colIdx * colW
                                         canvas.drawRect(
                                             cellLeft,
                                             cursorY,
@@ -316,7 +333,7 @@ class WordConversionRepository(private val context: Context) {
 
         val outDoc = XWPFDocument()
         var appliedFormatSummary = if (formatMode == DocumentPageFormatMode.KEEP_ORIGINAL) {
-            "Original Size & Margin"
+            "Original (${pdfInfo.originalGeometry.summaryBadge()})"
         } else {
             "${safePresetPaper.label} (${marginPreset.label})"
         }
@@ -334,13 +351,13 @@ class WordConversionRepository(private val context: Context) {
                             onProgress(
                                 idx + 1,
                                 total,
-                                "[${pad2(idx + 1)}/${pad2(total)}] Extracting text from page $pageNum..."
+                                "[${pad2(idx + 1)}/${pad2(total)}] Extracting text & margins from page $pageNum..."
                             )
 
                             val pdPage = pdDoc.getPage(pageNum - 1)
                             val box = pdPage.cropBox ?: pdPage.mediaBox
-                            val rawW = box?.width ?: 612f
-                            val rawH = box?.height ?: 792f
+                            val rawW = box?.width ?: pdfInfo.firstPageWidthPt.toFloat()
+                            val rawH = box?.height ?: pdfInfo.firstPageHeightPt.toFloat()
                             val rot = ((pdPage.rotation % 360) + 360) % 360
                             val pageW = if (rot == 90 || rot == 270) rawH else rawW
                             val pageH = if (rot == 90 || rot == 270) rawW else rawH
@@ -358,20 +375,18 @@ class WordConversionRepository(private val context: Context) {
                                     minX = if (stripper.hasText) stripper.minX else null,
                                     minY = if (stripper.hasText) stripper.minY else null,
                                     maxX = if (stripper.hasText) stripper.maxX else null,
-                                    maxY = if (stripper.hasText) stripper.maxY else null
+                                    maxY = if (stripper.hasText) stripper.maxY else null,
+                                    fallback = pdfInfo.originalGeometry
                                 )
                             } else {
                                 customGeom
                             }
 
-                            if (idx == 0) {
-                                if (formatMode == DocumentPageFormatMode.KEEP_ORIGINAL) {
-                                    appliedFormatSummary = "Original (${pageGeom.summaryBadge()})"
-                                }
-                            } else if (prevGeom != null && formatMode == DocumentPageFormatMode.KEEP_ORIGINAL &&
-                                (prevGeom!!.widthPt != pageGeom.widthPt || prevGeom!!.heightPt != pageGeom.heightPt)
+                            if (idx == 0 && formatMode == DocumentPageFormatMode.KEEP_ORIGINAL) {
+                                appliedFormatSummary = "Original (${pageGeom.summaryBadge()})"
+                            } else if (idx > 0 && prevGeom != null && formatMode == DocumentPageFormatMode.KEEP_ORIGINAL &&
+                                sectionGeometryChanged(prevGeom!!, pageGeom)
                             ) {
-                                // Emit a section break when source PDF page dimensions change
                                 val secPara = outDoc.createParagraph()
                                 val pPr = secPara.ctp.addNewPPr()
                                 applySectionGeometry(pPr.addNewSectPr(), prevGeom!!)
@@ -382,14 +397,23 @@ class WordConversionRepository(private val context: Context) {
                             prevGeom = pageGeom
                             lastGeom = pageGeom
 
+                            val bodyFontSize = if (formatMode == DocumentPageFormatMode.KEEP_ORIGINAL) {
+                                stripper.detectedFontSizePt()
+                            } else {
+                                11
+                            }
+
                             val lines = rawText.replace("\r\n", "\n").split("\n")
                             if (lines.all { it.isBlank() }) {
-                                outDoc.createParagraph().createRun().setText("[Page $pageNum — No extractable text]")
+                                outDoc.createParagraph().createRun().apply {
+                                    fontSize = bodyFontSize
+                                    setText("[Page $pageNum — No extractable text]")
+                                }
                             } else {
                                 for (line in lines) {
                                     val p = outDoc.createParagraph()
                                     val run = p.createRun()
-                                    run.fontSize = 11
+                                    run.fontSize = bodyFontSize
                                     run.setText(line)
                                 }
                             }
@@ -450,7 +474,7 @@ class WordConversionRepository(private val context: Context) {
                                 if (idx == 0 && formatMode == DocumentPageFormatMode.KEEP_ORIGINAL) {
                                     appliedFormatSummary = "Exact 1:1 (${page.width} × ${page.height} pt • 0 pt border)"
                                 } else if (idx > 0 && prevGeom != null && formatMode == DocumentPageFormatMode.KEEP_ORIGINAL &&
-                                    (prevGeom!!.widthPt != pageGeom.widthPt || prevGeom!!.heightPt != pageGeom.heightPt)
+                                    sectionGeometryChanged(prevGeom!!, pageGeom)
                                 ) {
                                     val secPara = outDoc.createParagraph()
                                     val pPr = secPara.ctp.addNewPPr()
@@ -463,9 +487,9 @@ class WordConversionRepository(private val context: Context) {
                                 lastGeom = pageGeom
 
                                 val maxImgWidthPt = (pageGeom.widthPt - pageGeom.marginLeftPt - pageGeom.marginRightPt)
-                                    .toDouble().coerceAtLeast(72.0)
+                                    .toDouble().coerceAtLeast(72.0) - if (formatMode == DocumentPageFormatMode.KEEP_ORIGINAL) 0.5 else 0.0
                                 val maxImgHeightPt = (pageGeom.heightPt - pageGeom.marginTopPt - pageGeom.marginBottomPt)
-                                    .toDouble().coerceAtLeast(72.0)
+                                    .toDouble().coerceAtLeast(72.0) - if (formatMode == DocumentPageFormatMode.KEEP_ORIGINAL) 0.5 else 0.0
                                 val fitScale = min(maxImgWidthPt / page.width, maxImgHeightPt / page.height)
                                 val drawW = page.width * fitScale
                                 val drawH = page.height * fitScale
@@ -512,8 +536,33 @@ class WordConversionRepository(private val context: Context) {
         )
     }
 
-    private fun extractDocxGeometry(doc: XWPFDocument): PageGeometrySpec {
-        val sectPr = doc.document.body?.takeIf { it.isSetSectPr }?.sectPr
+    private fun extractFirstDocxGeometry(doc: XWPFDocument): PageGeometrySpec {
+        val firstParaSect = doc.paragraphs.firstOrNull { it.ctp?.pPr?.isSetSectPr == true }?.ctp?.pPr?.sectPr
+        val bodySect = doc.document.body?.takeIf { it.isSetSectPr }?.sectPr
+        return parseSectPr(firstParaSect ?: bodySect)
+    }
+
+    private fun collectDocxSections(
+        doc: XWPFDocument,
+        elements: List<IBodyElement>
+    ): List<PageGeometrySpec> {
+        val list = mutableListOf<PageGeometrySpec>()
+        for (el in elements) {
+            if (el.elementType == BodyElementType.PARAGRAPH) {
+                val p = el as XWPFParagraph
+                if (p.ctp?.pPr?.isSetSectPr == true) {
+                    list.add(parseSectPr(p.ctp.pPr.sectPr))
+                }
+            }
+        }
+        val bodySect = doc.document.body?.takeIf { it.isSetSectPr }?.sectPr
+        if (bodySect != null || list.isEmpty()) {
+            list.add(parseSectPr(bodySect))
+        }
+        return list
+    }
+
+    private fun parseSectPr(sectPr: CTSectPr?): PageGeometrySpec {
         val pgSz = sectPr?.takeIf { it.isSetPgSz }?.pgSz
         val pgMar = sectPr?.takeIf { it.isSetPgMar }?.pgMar
 
@@ -523,15 +572,49 @@ class WordConversionRepository(private val context: Context) {
             null
         }
 
-        return DocumentGeometryMath.resolveDocxSectionGeometry(
-            rawWidthTwips = parseTwips(pgSz?.w),
-            rawHeightTwips = parseTwips(pgSz?.h),
-            isLandscape = orient,
-            marginTopTwips = parseTwips(pgMar?.top),
-            marginRightTwips = parseTwips(pgMar?.right),
-            marginBottomTwips = parseTwips(pgMar?.bottom),
-            marginLeftTwips = parseTwips(pgMar?.left)
+        val wPt = DocumentGeometryMath.parseOoxmlMeasureToPt(
+            pgSz?.w,
+            pgSz?.takeIf { it.isSetW }?.xgetW()?.stringValue
         )
+        val hPt = DocumentGeometryMath.parseOoxmlMeasureToPt(
+            pgSz?.h,
+            pgSz?.takeIf { it.isSetH }?.xgetH()?.stringValue
+        )
+        val topPt = DocumentGeometryMath.parseOoxmlMeasureToPt(
+            pgMar?.top,
+            pgMar?.xgetTop()?.stringValue
+        )
+        val rightPt = DocumentGeometryMath.parseOoxmlMeasureToPt(
+            pgMar?.right,
+            pgMar?.xgetRight()?.stringValue
+        )
+        val bottomPt = DocumentGeometryMath.parseOoxmlMeasureToPt(
+            pgMar?.bottom,
+            pgMar?.xgetBottom()?.stringValue
+        )
+        val leftPt = DocumentGeometryMath.parseOoxmlMeasureToPt(
+            pgMar?.left,
+            pgMar?.xgetLeft()?.stringValue
+        )
+
+        return DocumentGeometryMath.resolveDocxSectionGeometryFromPts(
+            rawWidthPt = wPt,
+            rawHeightPt = hPt,
+            isLandscape = orient,
+            marginTopPt = topPt,
+            marginRightPt = rightPt,
+            marginBottomPt = bottomPt,
+            marginLeftPt = leftPt
+        )
+    }
+
+    private fun sectionGeometryChanged(a: PageGeometrySpec, b: PageGeometrySpec): Boolean {
+        return a.widthPt != b.widthPt ||
+            a.heightPt != b.heightPt ||
+            kotlin.math.abs(a.marginLeftPt - b.marginLeftPt) > 2f ||
+            kotlin.math.abs(a.marginTopPt - b.marginTopPt) > 2f ||
+            kotlin.math.abs(a.marginRightPt - b.marginRightPt) > 2f ||
+            kotlin.math.abs(a.marginBottomPt - b.marginBottomPt) > 2f
     }
 
     private fun applySectionGeometry(sectPr: CTSectPr, geom: PageGeometrySpec) {
@@ -554,21 +637,13 @@ class WordConversionRepository(private val context: Context) {
         pgMar.footer = BigInteger.valueOf(hdrFtrTwips)
     }
 
-    private fun parseTwips(value: Any?): Long? {
-        return when (value) {
-            is BigInteger -> value.toLong()
-            is Number -> value.toLong()
-            is String -> value.toLongOrNull()
-            else -> value?.toString()?.toLongOrNull()
-        }
-    }
-
     private class MarginDetectingTextStripper : PDFTextStripper() {
         var minX = Float.MAX_VALUE
         var minY = Float.MAX_VALUE
         var maxX = Float.MIN_VALUE
         var maxY = Float.MIN_VALUE
         var hasText = false
+        private val fontSizes = mutableListOf<Int>()
 
         override fun writeString(text: String?, textPositions: MutableList<TextPosition>?) {
             super.writeString(text, textPositions)
@@ -583,12 +658,22 @@ class WordConversionRepository(private val context: Context) {
                 minY = minOf(minY, y - h)
                 maxX = maxOf(maxX, x + w)
                 maxY = maxOf(maxY, y)
+                val pt = tp.fontSizeInPt.roundToInt()
+                if (pt in 6..48) fontSizes.add(pt)
                 hasText = true
             }
         }
+
+        fun detectedFontSizePt(): Int {
+            if (fontSizes.isEmpty()) return 11
+            return fontSizes.groupingBy { it }.eachCount().maxByOrNull { it.value }?.key ?: 11
+        }
     }
 
-    private fun buildParagraphSpannable(paragraph: XWPFParagraph): SpannableStringBuilder {
+    private fun buildParagraphSpannable(
+        paragraph: XWPFParagraph,
+        defaultBodySizePt: Int
+    ): SpannableStringBuilder {
         val builder = SpannableStringBuilder()
         val styleName = paragraph.style.orEmpty()
         val defaultSizePt = when {
@@ -596,9 +681,9 @@ class WordConversionRepository(private val context: Context) {
             styleName.contains("Heading1", ignoreCase = true) || styleName == "1" -> 18
             styleName.contains("Heading2", ignoreCase = true) || styleName == "2" -> 15
             styleName.contains("Heading3", ignoreCase = true) || styleName == "3" -> 13
-            else -> 11
+            else -> defaultBodySizePt
         }
-        val headingBold = defaultSizePt > 11
+        val headingBold = defaultSizePt > defaultBodySizePt
 
         for (run in paragraph.runs) {
             val text = run.text() ?: continue

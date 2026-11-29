@@ -122,7 +122,8 @@ data class PdfDocumentInfo(
     val pageCount: Int,
     val firstPageThumbnail: Bitmap? = null,
     val firstPageWidthPt: Int = 612,
-    val firstPageHeightPt: Int = 792
+    val firstPageHeightPt: Int = 792,
+    val originalGeometry: PageGeometrySpec = PageGeometrySpec()
 )
 
 data class DocxDocumentInfo(
@@ -369,17 +370,46 @@ object DocumentGeometryMath {
 
     fun ptToTwips(pt: Float): Long = (pt.coerceAtLeast(0f) * TWIPS_PER_POINT).toLong()
 
-    fun resolveDocxSectionGeometry(
-        rawWidthTwips: Long?,
-        rawHeightTwips: Long?,
+    /**
+     * Parses OOXML dimension values in twips (BigInteger / Number / numeric String) or
+     * explicit unit strings ("pt", "in", "mm", "cm", "pc", "pi") into PDF points (1/72 in).
+     */
+    fun parseOoxmlMeasureToPt(raw: Any?, xmlString: String? = null): Float? {
+        when (raw) {
+            is Number -> return (raw.toDouble() / 20.0).toFloat().takeIf { it >= 0f }
+        }
+        val text = (raw?.toString() ?: xmlString)?.trim()?.lowercase().orEmpty()
+        if (text.isEmpty()) return null
+
+        val unitSuffixes = listOf(
+            "pt" to 1.0,
+            "in" to 72.0,
+            "mm" to (72.0 / 25.4),
+            "cm" to (72.0 / 2.54),
+            "pc" to 12.0,
+            "pi" to 12.0
+        )
+        for ((suffix, multiplier) in unitSuffixes) {
+            if (text.endsWith(suffix)) {
+                val num = text.removeSuffix(suffix).trim().toDoubleOrNull() ?: return null
+                return (num * multiplier).toFloat().takeIf { it >= 0f }
+            }
+        }
+        val twips = text.toDoubleOrNull() ?: return null
+        return (twips / 20.0).toFloat().takeIf { it >= 0f }
+    }
+
+    fun resolveDocxSectionGeometryFromPts(
+        rawWidthPt: Float?,
+        rawHeightPt: Float?,
         isLandscape: Boolean?,
-        marginTopTwips: Long?,
-        marginRightTwips: Long?,
-        marginBottomTwips: Long?,
-        marginLeftTwips: Long?
+        marginTopPt: Float?,
+        marginRightPt: Float?,
+        marginBottomPt: Float?,
+        marginLeftPt: Float?
     ): PageGeometrySpec {
-        var wPt = (twipsToPt(rawWidthTwips)?.toInt() ?: 612).coerceIn(144, 2880)
-        var hPt = (twipsToPt(rawHeightTwips)?.toInt() ?: 792).coerceIn(144, 2880)
+        var wPt = (rawWidthPt?.toInt() ?: 612).coerceIn(144, 2880)
+        var hPt = (rawHeightPt?.toInt() ?: 792).coerceIn(144, 2880)
 
         if (isLandscape == true && wPt < hPt) {
             val tmp = wPt; wPt = hPt; hPt = tmp
@@ -388,10 +418,10 @@ object DocumentGeometryMath {
         }
 
         val maxSideMargin = minOf(wPt, hPt) * 0.4f
-        val top = (twipsToPt(marginTopTwips) ?: 72f).coerceIn(0f, maxSideMargin)
-        val right = (twipsToPt(marginRightTwips) ?: 72f).coerceIn(0f, maxSideMargin)
-        val bottom = (twipsToPt(marginBottomTwips) ?: 72f).coerceIn(0f, maxSideMargin)
-        val left = (twipsToPt(marginLeftTwips) ?: 72f).coerceIn(0f, maxSideMargin)
+        val top = (marginTopPt ?: 72f).coerceIn(0f, maxSideMargin)
+        val right = (marginRightPt ?: 72f).coerceIn(0f, maxSideMargin)
+        val bottom = (marginBottomPt ?: 72f).coerceIn(0f, maxSideMargin)
+        val left = (marginLeftPt ?: 72f).coerceIn(0f, maxSideMargin)
 
         return PageGeometrySpec(
             widthPt = wPt,
@@ -403,24 +433,44 @@ object DocumentGeometryMath {
         )
     }
 
+    fun resolveDocxSectionGeometry(
+        rawWidthTwips: Long?,
+        rawHeightTwips: Long?,
+        isLandscape: Boolean?,
+        marginTopTwips: Long?,
+        marginRightTwips: Long?,
+        marginBottomTwips: Long?,
+        marginLeftTwips: Long?
+    ): PageGeometrySpec = resolveDocxSectionGeometryFromPts(
+        rawWidthPt = twipsToPt(rawWidthTwips),
+        rawHeightPt = twipsToPt(rawHeightTwips),
+        isLandscape = isLandscape,
+        marginTopPt = twipsToPt(marginTopTwips),
+        marginRightPt = twipsToPt(marginRightTwips),
+        marginBottomPt = twipsToPt(marginBottomTwips),
+        marginLeftPt = twipsToPt(marginLeftTwips)
+    )
+
     fun inferMarginsFromTextBounds(
         pageWidthPt: Float,
         pageHeightPt: Float,
         minX: Float?,
         minY: Float?,
         maxX: Float?,
-        maxY: Float?
+        maxY: Float?,
+        fallback: PageGeometrySpec? = null
     ): PageGeometrySpec {
         val wInt = pageWidthPt.toInt().coerceAtLeast(72)
         val hInt = pageHeightPt.toInt().coerceAtLeast(72)
         if (minX == null || minY == null || maxX == null || maxY == null) {
-            return PageGeometrySpec(widthPt = wInt, heightPt = hInt)
+            return fallback?.copy(widthPt = wInt, heightPt = hInt)
+                ?: PageGeometrySpec(widthPt = wInt, heightPt = hInt)
         }
-        val maxMargin = minOf(pageWidthPt, pageHeightPt) * 0.35f
-        val left = minX.coerceIn(18f, maxMargin)
-        val right = (pageWidthPt - maxX).coerceIn(18f, maxMargin)
-        val top = minY.coerceIn(18f, maxMargin)
-        val bottom = (pageHeightPt - maxY).coerceIn(18f, maxMargin)
+        val maxMargin = minOf(pageWidthPt, pageHeightPt) * 0.4f
+        val left = minX.coerceIn(0f, maxMargin)
+        val right = (pageWidthPt - maxX).coerceIn(0f, maxMargin)
+        val top = minY.coerceIn(0f, maxMargin)
+        val bottom = (pageHeightPt - maxY).coerceIn(0f, maxMargin)
         return PageGeometrySpec(
             widthPt = wInt,
             heightPt = hInt,

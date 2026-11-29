@@ -12,12 +12,14 @@ import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import androidx.documentfile.provider.DocumentFile
 import com.forgefolio.app.model.ConversionResult
+import com.forgefolio.app.model.DocumentGeometryMath
 import com.forgefolio.app.model.ImageOutputFormat
 import com.forgefolio.app.model.ImagePageLayout
 import com.forgefolio.app.model.ImagePageMargin
 import com.forgefolio.app.model.ImagePdfLayoutEngine
 import com.forgefolio.app.model.ImageScaleMode
 import com.forgefolio.app.model.ImageSlotAlignment
+import com.forgefolio.app.model.PageGeometrySpec
 import com.forgefolio.app.model.PageOrientation
 import com.forgefolio.app.model.PageRangeParser
 import com.forgefolio.app.model.PaperSizePreset
@@ -42,6 +44,7 @@ class PdfConversionRepository(private val context: Context) {
         var thumb: Bitmap? = null
         var firstW = 612
         var firstH = 792
+        var originalGeom = PageGeometrySpec()
 
         SafFileHelper.withSeekablePdfDescriptor(context, uri) { fd ->
             PdfRenderer(fd).use { renderer ->
@@ -58,6 +61,7 @@ class PdfConversionRepository(private val context: Context) {
                         Canvas(bmp).drawColor(Color.WHITE)
                         page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
                         thumb = bmp
+                        originalGeom = inferVisualMarginsFromThumbnail(bmp, firstW.toFloat(), firstH.toFloat())
                     }
                 }
             }
@@ -69,7 +73,53 @@ class PdfConversionRepository(private val context: Context) {
             pageCount = pageCount,
             firstPageThumbnail = thumb,
             firstPageWidthPt = firstW,
-            firstPageHeightPt = firstH
+            firstPageHeightPt = firstH,
+            originalGeometry = originalGeom
+        )
+    }
+
+    private fun inferVisualMarginsFromThumbnail(
+        bmp: Bitmap,
+        pageW: Float,
+        pageH: Float
+    ): PageGeometrySpec {
+        val w = bmp.width
+        val h = bmp.height
+        if (w <= 0 || h <= 0) return PageGeometrySpec(widthPt = pageW.toInt(), heightPt = pageH.toInt())
+        val pixels = IntArray(w * h)
+        bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+
+        var minX = w
+        var minY = h
+        var maxX = -1
+        var maxY = -1
+        for (y in 0 until h) {
+            val rowOffset = y * w
+            for (x in 0 until w) {
+                val px = pixels[rowOffset + x]
+                val r = Color.red(px)
+                val g = Color.green(px)
+                val b = Color.blue(px)
+                if (r < 246 || g < 246 || b < 246) {
+                    if (x < minX) minX = x
+                    if (x > maxX) maxX = x
+                    if (y < minY) minY = y
+                    if (y > maxY) maxY = y
+                }
+            }
+        }
+        if (maxX < minX || maxY < minY) {
+            return PageGeometrySpec(widthPt = pageW.toInt().coerceAtLeast(72), heightPt = pageH.toInt().coerceAtLeast(72))
+        }
+        val ptPerPxX = pageW / w.toFloat()
+        val ptPerPxY = pageH / h.toFloat()
+        return DocumentGeometryMath.inferMarginsFromTextBounds(
+            pageWidthPt = pageW,
+            pageHeightPt = pageH,
+            minX = minX * ptPerPxX,
+            minY = minY * ptPerPxY,
+            maxX = (maxX + 1) * ptPerPxX,
+            maxY = (maxY + 1) * ptPerPxY
         )
     }
 

@@ -89,7 +89,7 @@ fun PdfToWordScreen(
                 InteractiveFolioPreview(
                     bitmap = state.pdfToDocxPreviewBitmap ?: doc.firstPageThumbnail,
                     displayName = doc.displayName,
-                    sizeLabel = "SIZE: ${PageRangeParser.formatBytes(doc.sizeBytes)} • ${doc.pageCount} PAGES • ${doc.firstPageWidthPt}×${doc.firstPageHeightPt} PT",
+                    sizeLabel = "SIZE: ${PageRangeParser.formatBytes(doc.sizeBytes)} • ${doc.pageCount} PAGES • ${doc.originalGeometry.summaryBadge()}",
                     currentPageZeroBased = state.pdfToDocxPreviewPage,
                     totalPages = doc.pageCount,
                     onPrevPage = { viewModel.stepPdfToDocxPreview(-1) },
@@ -139,8 +139,8 @@ fun PdfToWordScreen(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 DocumentPageFormatMode.entries.forEach { modeOpt ->
                     val dynamicBadge = if (modeOpt == DocumentPageFormatMode.KEEP_ORIGINAL) {
-                        state.pdfToDocxInfo?.let { "${it.firstPageWidthPt} × ${it.firstPageHeightPt} pt" }
-                            ?: "Match PDF Size & Margin"
+                        state.pdfToDocxInfo?.originalGeometry?.summaryBadge()
+                            ?: "Follow Imported PDF Size & Margin"
                     } else {
                         modeOpt.badge
                     }
