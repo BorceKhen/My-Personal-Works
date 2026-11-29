@@ -8,6 +8,7 @@ import com.forgefolio.app.data.PdfConversionRepository
 import com.forgefolio.app.data.WordConversionRepository
 import com.forgefolio.app.model.ConversionProgress
 import com.forgefolio.app.model.ConversionResult
+import com.forgefolio.app.model.DocumentPageFormatMode
 import com.forgefolio.app.model.DocxDocumentInfo
 import com.forgefolio.app.model.ForgeTab
 import com.forgefolio.app.model.ImageOutputFormat
@@ -63,6 +64,7 @@ data class ConverterUiState(
 
     // Tab 3: DOCX -> PDF
     val docxToPdfInfo: DocxDocumentInfo? = null,
+    val docxToPdfFormatMode: DocumentPageFormatMode = DocumentPageFormatMode.KEEP_ORIGINAL,
     val docxToPdfPaper: PaperSizePreset = PaperSizePreset.SHORT_BOND,
     val docxToPdfMargin: MarginPreset = MarginPreset.NORMAL,
 
@@ -74,6 +76,9 @@ data class ConverterUiState(
     val pdfToDocxCustomRange: String = "1",
     val pdfToDocxMode: PdfToWordMode = PdfToWordMode.EDITABLE_TEXT,
     val pdfToDocxExactDpi: Int = 150,
+    val pdfToDocxFormatMode: DocumentPageFormatMode = DocumentPageFormatMode.KEEP_ORIGINAL,
+    val pdfToDocxPaper: PaperSizePreset = PaperSizePreset.SHORT_BOND,
+    val pdfToDocxMargin: MarginPreset = MarginPreset.NORMAL,
 
     // Interactive Library Shelf History
     val shelfHistory: List<ShelfArchiveEntry> = emptyList()
@@ -294,6 +299,7 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun updateDocxToPdfFormatMode(mode: DocumentPageFormatMode) = _uiState.update { it.copy(docxToPdfFormatMode = mode) }
     fun updateDocxToPdfPaper(paper: PaperSizePreset) = _uiState.update { it.copy(docxToPdfPaper = paper) }
     fun updateDocxToPdfMargin(margin: MarginPreset) = _uiState.update { it.copy(docxToPdfMargin = margin) }
 
@@ -304,6 +310,7 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
         launchConversion {
             wordRepo.convertDocxToPdf(
                 docxInfo = doc,
+                formatMode = snapshot.docxToPdfFormatMode,
                 paperPreset = snapshot.docxToPdfPaper,
                 marginPreset = snapshot.docxToPdfMargin,
                 outputUri = outputUri,
@@ -362,6 +369,9 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
     fun updatePdfToDocxCustomRange(range: String) = _uiState.update { it.copy(pdfToDocxCustomRange = range) }
     fun updatePdfToDocxMode(mode: PdfToWordMode) = _uiState.update { it.copy(pdfToDocxMode = mode) }
     fun updatePdfToDocxExactDpi(dpi: Int) = _uiState.update { it.copy(pdfToDocxExactDpi = dpi) }
+    fun updatePdfToDocxFormatMode(mode: DocumentPageFormatMode) = _uiState.update { it.copy(pdfToDocxFormatMode = mode) }
+    fun updatePdfToDocxPaper(paper: PaperSizePreset) = _uiState.update { it.copy(pdfToDocxPaper = paper) }
+    fun updatePdfToDocxMargin(margin: MarginPreset) = _uiState.update { it.copy(pdfToDocxMargin = margin) }
 
     fun executePdfToDocx(outputUri: Uri) {
         val snapshot = _uiState.value
@@ -374,6 +384,9 @@ class ConverterViewModel(application: Application) : AndroidViewModel(applicatio
                 pageRangeRaw = range,
                 mode = snapshot.pdfToDocxMode,
                 renderDpi = snapshot.pdfToDocxExactDpi,
+                formatMode = snapshot.pdfToDocxFormatMode,
+                paperPreset = snapshot.pdfToDocxPaper,
+                marginPreset = snapshot.pdfToDocxMargin,
                 outputUri = outputUri,
                 onProgress = ::emitProgress
             )

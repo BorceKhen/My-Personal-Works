@@ -40,12 +40,16 @@ class PdfConversionRepository(private val context: Context) {
         val (name, size) = SafFileHelper.queryFileMeta(context, uri, "document.pdf")
         var pageCount = 0
         var thumb: Bitmap? = null
+        var firstW = 612
+        var firstH = 792
 
         SafFileHelper.withSeekablePdfDescriptor(context, uri) { fd ->
             PdfRenderer(fd).use { renderer ->
                 pageCount = renderer.pageCount
                 if (pageCount > 0) {
                     renderer.openPage(0).use { page ->
+                        firstW = page.width
+                        firstH = page.height
                         val maxThumb = 420f
                         val scale = min(maxThumb / page.width, maxThumb / page.height).coerceAtMost(2f)
                         val w = (page.width * scale).roundToInt().coerceAtLeast(1)
@@ -63,7 +67,9 @@ class PdfConversionRepository(private val context: Context) {
             displayName = name,
             sizeBytes = size,
             pageCount = pageCount,
-            firstPageThumbnail = thumb
+            firstPageThumbnail = thumb,
+            firstPageWidthPt = firstW,
+            firstPageHeightPt = firstH
         )
     }
 

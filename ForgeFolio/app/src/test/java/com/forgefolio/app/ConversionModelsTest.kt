@@ -1,5 +1,6 @@
 package com.forgefolio.app
 
+import com.forgefolio.app.model.DocumentGeometryMath
 import com.forgefolio.app.model.ImagePageLayout
 import com.forgefolio.app.model.ImagePdfLayoutEngine
 import com.forgefolio.app.model.ImageScaleMode
@@ -90,5 +91,39 @@ class ConversionModelsTest {
         )
         assertEquals(0f, topAligned.top, 0.01f)
         assertEquals(150f, topAligned.height, 0.01f)
+    }
+
+    @Test
+    fun documentGeometryMathPreservesDocxAndPdfBounds() {
+        // A4 landscape in twips (11906 x 16838 portrait -> swapped by landscape flag) with 0.5 in (720 twips) margins
+        val a4Landscape = DocumentGeometryMath.resolveDocxSectionGeometry(
+            rawWidthTwips = 11906L,
+            rawHeightTwips = 16838L,
+            isLandscape = true,
+            marginTopTwips = 720L,
+            marginRightTwips = 1080L,
+            marginBottomTwips = 720L,
+            marginLeftTwips = 1440L
+        )
+        assertEquals(841, a4Landscape.widthPt)
+        assertEquals(595, a4Landscape.heightPt)
+        assertEquals(36f, a4Landscape.marginTopPt, 0.1f)
+        assertEquals(54f, a4Landscape.marginRightPt, 0.1f)
+        assertEquals(72f, a4Landscape.marginLeftPt, 0.1f)
+
+        val inferred = DocumentGeometryMath.inferMarginsFromTextBounds(
+            pageWidthPt = 612f,
+            pageHeightPt = 792f,
+            minX = 54f,
+            minY = 60f,
+            maxX = 550f,
+            maxY = 730f
+        )
+        assertEquals(612, inferred.widthPt)
+        assertEquals(792, inferred.heightPt)
+        assertEquals(54f, inferred.marginLeftPt, 0.1f)
+        assertEquals(62f, inferred.marginRightPt, 0.1f)
+        assertEquals(60f, inferred.marginTopPt, 0.1f)
+        assertEquals(62f, inferred.marginBottomPt, 0.1f)
     }
 }
