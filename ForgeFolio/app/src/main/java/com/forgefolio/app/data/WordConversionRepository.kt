@@ -57,6 +57,7 @@ import org.apache.xmlbeans.XmlObject
 import org.openxmlformats.schemas.wordprocessingml.x2006.main.CTSectPr
 import org.openxmlformats.schemas.wordprocessingml.x2006.main.STBrType
 import org.openxmlformats.schemas.wordprocessingml.x2006.main.STPageOrientation
+import java.io.BufferedOutputStream
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.math.BigInteger
@@ -146,6 +147,19 @@ class WordConversionRepository(private val context: Context) {
                     }.getOrNull() ?: 11
 
                     val drawnPictureParts = mutableSetOf<String>()
+                    val pictureBytesCache = HashMap<String, ByteArray>()
+                    val hasAnyDocxPictures = xwpf.allPictures.isNotEmpty()
+                    fun getCachedPictureBytes(pData: XWPFPictureData): Pair<String, ByteArray>? {
+                        val key = pData.packagePart?.partName?.name
+                        if (key != null) {
+                            val existing = pictureBytesCache[key]
+                            if (existing != null) return key to existing
+                        }
+                        val bytes = pData.data ?: return null
+                        val finalKey = key ?: "pic_${bytes.contentHashCode()}"
+                        pictureBytesCache[finalKey] = bytes
+                        return finalKey to bytes
+                    }
                     val headerText = xwpf.headerList
                         .mapNotNull { it.text?.trim()?.takeIf { t -> t.isNotEmpty() } }
                         .joinToString(" • ")
@@ -233,30 +247,52 @@ class WordConversionRepository(private val context: Context) {
                         val heightPtHint: Float?
                     )
 
-                    fun collectParagraphPictures(para: XWPFParagraph): List<PictureRenderSpec> {
+                    fun paragraphHasComplexXml(para: XWPFParagraph): Boolean {
+                        if (para.runs.any { (it.ctr?.sizeOfDrawingArray() ?: 0) > 0 || (it.ctr?.sizeOfPictArray() ?: 0) > 0 }) {
+                            return true
+                        }
+                        val children = para.ctp?.domNode?.childNodes ?: return false
+                        for (i in 0 until children.length) {
+                            val local = children.item(i)?.localName ?: continue
+                            if (local != "pPr" && local != "r" && local != "bookmarkStart" &&
+                                local != "bookmarkEnd" && local != "proofErr"
+                            ) {
+                                return true
+                            }
+                        }
+                        return false
+                    }
+
+                    fun collectParagraphPictures(para: XWPFParagraph, hasComplexXml: Boolean): List<PictureRenderSpec> {
+                        if (!hasAnyDocxPictures) return emptyList()
                         val collected = mutableListOf<PictureRenderSpec>()
                         val seenInPara = mutableSetOf<String>()
 
-                        para.runs.flatMap { it.embeddedPictures }.forEach { pic ->
-                            val pData = pic.pictureData ?: return@forEach
-                            val bytes = pData.data ?: return@forEach
-                            val key = pData.packagePart?.partName?.name ?: "pic_${bytes.contentHashCode()}"
-                            val ext = runCatching { pic.ctPicture?.spPr?.xfrm?.ext }.getOrNull()
-                            val wPt = ext?.cx?.takeIf { it > 0L }?.let { Units.toPoints(it).toFloat() }
-                            val hPt = ext?.cy?.takeIf { it > 0L }?.let { Units.toPoints(it).toFloat() }
-                            collected.add(PictureRenderSpec(bytes, key, wPt, hPt))
-                            seenInPara.add(key)
+                        para.runs.forEach { run ->
+                            if ((run.ctr?.sizeOfDrawingArray() ?: 0) == 0 && (run.ctr?.sizeOfPictArray() ?: 0) == 0) {
+                                return@forEach
+                            }
+                            run.embeddedPictures.forEach { pic ->
+                                val pData = pic.pictureData ?: return@forEach
+                                val (key, bytes) = getCachedPictureBytes(pData) ?: return@forEach
+                                val ext = runCatching { pic.ctPicture?.spPr?.xfrm?.ext }.getOrNull()
+                                val wPt = ext?.cx?.takeIf { it > 0L }?.let { Units.toPoints(it).toFloat() }
+                                val hPt = ext?.cy?.takeIf { it > 0L }?.let { Units.toPoints(it).toFloat() }
+                                collected.add(PictureRenderSpec(bytes, key, wPt, hPt))
+                                seenInPara.add(key)
+                            }
                         }
 
-                        // Also scan XML relationships in <mc:AlternateContent>, VML <v:imagedata>, or anchors
-                        val xmlIds = extractXmlRelationshipIds(para.ctp)
-                        for (rId in xmlIds) {
-                            val pData = xwpf.getPictureDataByID(rId) ?: continue
-                            val bytes = pData.data ?: continue
-                            val key = pData.packagePart?.partName?.name ?: "rel_$rId"
-                            if (key !in seenInPara) {
-                                collected.add(PictureRenderSpec(bytes, key, null, null))
-                                seenInPara.add(key)
+                        // Only scan XML relationships when complex drawing/VML/AlternateContent nodes exist
+                        if (hasComplexXml) {
+                            val xmlIds = extractXmlRelationshipIds(para.ctp)
+                            for (rId in xmlIds) {
+                                val pData = xwpf.getPictureDataByID(rId) ?: continue
+                                val (key, bytes) = getCachedPictureBytes(pData) ?: continue
+                                if (key !in seenInPara) {
+                                    collected.add(PictureRenderSpec(bytes, key, null, null))
+                                    seenInPara.add(key)
+                                }
                             }
                         }
                         return collected
@@ -269,7 +305,8 @@ class WordConversionRepository(private val context: Context) {
                         align: ParagraphAlignment
                     ) {
                         for (spec in specs) {
-                            val bmp = decodeSampledBytes(spec.data, 2048) ?: continue
+                            // 1200 px max (~150-200 DPI for page PDF) avoids slow 16MP Skia PDF re-encoding
+                            val bmp = decodeSampledBytes(spec.data, 1200) ?: continue
                             try {
                                 val origWPt = spec.widthPtHint ?: bmp.width.toFloat()
                                 val origHPt = spec.heightPtHint ?: bmp.height.toFloat()
@@ -313,8 +350,9 @@ class WordConversionRepository(private val context: Context) {
 
                     fun renderParagraph(para: XWPFParagraph, isLastElement: Boolean) {
                         val spannable = buildParagraphSpannable(para, docDefaultFontPt, listCounters)
-                        val pictures = collectParagraphPictures(para)
-                        val textBoxStrings = extractTextBoxParagraphs(para.ctp)
+                        val isComplex = paragraphHasComplexXml(para)
+                        val pictures = collectParagraphPictures(para, isComplex)
+                        val textBoxStrings = if (isComplex) extractTextBoxParagraphs(para.ctp) else emptyList()
                         val hasManualPageBreak = para.runs.any { run ->
                             run.ctr?.brList?.any { it.type == STBrType.PAGE } == true
                         }
@@ -430,7 +468,7 @@ class WordConversionRepository(private val context: Context) {
                                 ).build()
                             }
                             val cellPicturesList = cells.map { cell ->
-                                cell.paragraphs.flatMap { p -> collectParagraphPictures(p) }
+                                cell.paragraphs.flatMap { p -> collectParagraphPictures(p, paragraphHasComplexXml(p)) }
                             }
                             val cellImgHeights = cellPicturesList.map { pics ->
                                 var sumH = 0f
@@ -469,7 +507,7 @@ class WordConversionRepository(private val context: Context) {
                                     val txtH = cellLayouts[colIdx].height.toFloat()
                                     var imgY = cursorY + cellPadding + if (txtH > 0f) txtH + 4f else 0f
                                     for (spec in pics) {
-                                        val bmp = decodeSampledBytes(spec.data, 1024) ?: continue
+                                        val bmp = decodeSampledBytes(spec.data, 640) ?: continue
                                         try {
                                             val origW = spec.widthPtHint ?: bmp.width.toFloat()
                                             val origH = spec.heightPtHint ?: bmp.height.toFloat()
@@ -538,10 +576,11 @@ class WordConversionRepository(private val context: Context) {
                         renderBodyElements(listOf(element))
                     }
 
-                    // Failsafe: ensure any attached header/footer/unreferenced pictures in doc.allPictures are never lost
+                    // Failsafe: check partName before unzipping bytes so already-drawn images are skipped in O(1)
                     val unrenderedPictures = xwpf.allPictures.mapNotNull { pData ->
-                        val bytes = pData.data ?: return@mapNotNull null
-                        val key = pData.packagePart?.partName?.name ?: "pic_${bytes.contentHashCode()}"
+                        val knownName = pData.packagePart?.partName?.name
+                        if (knownName != null && knownName in drawnPictureParts) return@mapNotNull null
+                        val (key, bytes) = getCachedPictureBytes(pData) ?: return@mapNotNull null
                         if (key in drawnPictureParts) null else PictureRenderSpec(bytes, key, null, null)
                     }
                     if (unrenderedPictures.isNotEmpty()) {
@@ -557,8 +596,12 @@ class WordConversionRepository(private val context: Context) {
                 }
             } ?: error("Unable to open Word (.docx) file.")
 
+            onProgress(1, 1, "Writing PDF & encoding images to storage...")
             context.contentResolver.openOutputStream(outputUri)?.use { out ->
-                pdfDoc.writeTo(out)
+                BufferedOutputStream(out, 65536).use { buffered ->
+                    pdfDoc.writeTo(buffered)
+                    buffered.flush()
+                }
             } ?: error("Unable to open output PDF stream.")
         } finally {
             pdfDoc.close()
@@ -867,8 +910,12 @@ class WordConversionRepository(private val context: Context) {
                 }
             }
 
+            onProgress(1, 1, "Writing .docx archive to storage...")
             context.contentResolver.openOutputStream(outputUri)?.use { out ->
-                outDoc.write(out)
+                BufferedOutputStream(out, 65536).use { buffered ->
+                    outDoc.write(buffered)
+                    buffered.flush()
+                }
             } ?: error("Unable to open DOCX output stream.")
         } finally {
             outDoc.close()
@@ -1256,11 +1303,14 @@ class WordConversionRepository(private val context: Context) {
     private fun decodeSampledBytes(bytes: ByteArray, maxDim: Int): Bitmap? {
         val bounds = decodeBoundsOnly(bytes) ?: return null
         var sample = 1
-        while (bounds.first / sample > maxDim || bounds.second / sample > maxDim) {
+        while (bounds.first / (sample * 2) >= maxDim || bounds.second / (sample * 2) >= maxDim) {
             sample *= 2
         }
         val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
+        val scaled = downscaleBitmapIfLarge(decoded, maxDim)
+        if (scaled !== decoded) decoded.recycle()
+        return scaled
     }
 
     private fun downscaleBitmapIfLarge(source: Bitmap, maxDim: Int): Bitmap {
