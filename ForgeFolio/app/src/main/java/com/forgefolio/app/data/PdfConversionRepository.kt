@@ -26,7 +26,14 @@ import com.forgefolio.app.model.PaperSizePreset
 import com.forgefolio.app.model.PdfDocumentInfo
 import com.forgefolio.app.model.PdfToImageOutputMode
 import com.forgefolio.app.model.SelectedImageItem
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.util.UUID
 import java.util.zip.ZipEntry
@@ -174,44 +181,97 @@ class PdfConversionRepository(private val context: Context) {
         val callerContext = coroutineContext
         var exportedCount = 0
 
-        SafFileHelper.withSeekablePdfDescriptor(context, pdfInfo.uri) { fd ->
-            PdfRenderer(fd).use { renderer ->
-                val targetPages = PageRangeParser.parse(pageRangeRaw, renderer.pageCount)
-                require(targetPages.isNotEmpty()) { "No valid pages matched range \"$pageRangeRaw\"." }
+        val pdfHandle = SafFileHelper.openSeekablePdfDescriptor(context, pdfInfo.uri)
+        val renderer = PdfRenderer(pdfHandle.descriptor)
+        try {
+            val targetPages = PageRangeParser.parse(pageRangeRaw, renderer.pageCount)
+            require(targetPages.isNotEmpty()) { "No valid pages matched range \"$pageRangeRaw\"." }
 
-                val total = targetPages.size
+            val total = targetPages.size
 
-                if (outputMode == PdfToImageOutputMode.ZIP) {
-                    val outStream = context.contentResolver.openOutputStream(outputUri)
-                        ?: error("Unable to open ZIP output stream.")
-                    ZipOutputStream(outStream).use { zos ->
-                        targetPages.forEachIndexed { idx, pageNum ->
-                            callerContext.ensureActive()
-                            onProgress(idx + 1, total, "[${pad2(idx + 1)}/${pad2(total)}] Rendering page $pageNum @ $dpi DPI...")
-                            val bytes = renderPageToBytes(renderer, pageNum - 1, dpi, compressFmt, clampedQuality)
+            if (outputMode == PdfToImageOutputMode.ZIP) {
+                val outStream = context.contentResolver.openOutputStream(outputUri)
+                    ?: error("Unable to open ZIP output stream.")
+                val zos = ZipOutputStream(BufferedOutputStream(outStream, 65536))
+                try {
+                    coroutineScope {
+                        val encodeSem = Semaphore(3)
+                        val queue = ArrayDeque<Pair<Int, Deferred<ByteArray>>>()
+                        val maxQueued = 3
+
+                        suspend fun flushOldest() {
+                            val (pageNum, job) = queue.removeFirst()
+                            val bytes = job.await()
                             val entryName = "${baseName}_page_${String.format("%03d", pageNum)}.${format.ext}"
                             zos.putNextEntry(ZipEntry(entryName))
                             zos.write(bytes)
                             zos.closeEntry()
                             exportedCount++
                         }
+
+                        targetPages.forEachIndexed { idx, pageNum ->
+                            callerContext.ensureActive()
+                            onProgress(idx + 1, total, "[${pad2(idx + 1)}/${pad2(total)}] Rendering page $pageNum @ $dpi DPI...")
+                            val renderedBmp = renderPageBitmap(renderer, pageNum - 1, dpi)
+                            val job = async(Dispatchers.Default) {
+                                encodeSem.withPermit {
+                                    compressAndRecycle(renderedBmp, compressFmt, clampedQuality)
+                                }
+                            }
+                            queue.addLast(pageNum to job)
+                            if (queue.size >= maxQueued) {
+                                flushOldest()
+                            }
+                        }
+                        while (queue.isNotEmpty()) {
+                            flushOldest()
+                        }
                     }
-                } else {
-                    val treeDir = DocumentFile.fromTreeUri(context, outputUri)
-                        ?: error("Unable to access selected output folder.")
-                    targetPages.forEachIndexed { idx, pageNum ->
-                        callerContext.ensureActive()
-                        onProgress(idx + 1, total, "[${pad2(idx + 1)}/${pad2(total)}] Writing page $pageNum.${format.ext}...")
-                        val bytes = renderPageToBytes(renderer, pageNum - 1, dpi, compressFmt, clampedQuality)
+                } finally {
+                    zos.close()
+                }
+            } else {
+                val treeDir = DocumentFile.fromTreeUri(context, outputUri)
+                    ?: error("Unable to access selected output folder.")
+                coroutineScope {
+                    val encodeSem = Semaphore(3)
+                    val queue = ArrayDeque<Pair<Int, Deferred<ByteArray>>>()
+                    val maxQueued = 3
+
+                    suspend fun flushOldestToFolder() {
+                        val (pageNum, job) = queue.removeFirst()
+                        val bytes = job.await()
                         val fileName = "${baseName}_page_${String.format("%03d", pageNum)}.${format.ext}"
                         val docFile = treeDir.createFile(format.mimeType, fileName)
                             ?: error("Failed to create $fileName in destination folder.")
-                        context.contentResolver.openOutputStream(docFile.uri)?.use { it.write(bytes) }
-                            ?: error("Unable to write $fileName.")
+                        context.contentResolver.openOutputStream(docFile.uri)?.use { out ->
+                            BufferedOutputStream(out, 65536).use { it.write(bytes) }
+                        } ?: error("Unable to write $fileName.")
                         exportedCount++
+                    }
+
+                    targetPages.forEachIndexed { idx, pageNum ->
+                        callerContext.ensureActive()
+                        onProgress(idx + 1, total, "[${pad2(idx + 1)}/${pad2(total)}] Writing page $pageNum.${format.ext}...")
+                        val renderedBmp = renderPageBitmap(renderer, pageNum - 1, dpi)
+                        val job = async(Dispatchers.Default) {
+                            encodeSem.withPermit {
+                                compressAndRecycle(renderedBmp, compressFmt, clampedQuality)
+                            }
+                        }
+                        queue.addLast(pageNum to job)
+                        if (queue.size >= maxQueued) {
+                            flushOldestToFolder()
+                        }
+                    }
+                    while (queue.isNotEmpty()) {
+                        flushOldestToFolder()
                     }
                 }
             }
+        } finally {
+            runCatching { renderer.close() }
+            pdfHandle.close()
         }
 
         val (outName, _) = SafFileHelper.queryFileMeta(
@@ -245,72 +305,99 @@ class PdfConversionRepository(private val context: Context) {
         val totalPages = pages.size
         val pdfDocument = PdfDocument()
         try {
-            pages.forEachIndexed { pageIndex, pageItems ->
-                coroutineContext.ensureActive()
-                onProgress(
-                    pageIndex + 1,
-                    totalPages,
-                    "[${pad2(pageIndex + 1)}/${pad2(totalPages)}] Laying out PDF page ${pageIndex + 1} (${pageItems.size} plate(s))..."
-                )
+            val maxEdge = if (layout == ImagePageLayout.SINGLE) 1800 else 1280
+            coroutineScope {
+                val decodeSem = Semaphore(4)
+                val prefetchWindow = 4
+                val prefetched = HashMap<Int, Deferred<Bitmap>>()
+                var nextToPrefetch = 0
 
-                val (refW, refH) = pageItems.first().effectiveDimensions()
-                val (pageW, pageH) = ImagePdfLayoutEngine.resolvePageDimensionsPt(
-                    refWidthPx = refW,
-                    refHeightPx = refH,
-                    preset = paperPreset,
-                    orientation = orientation
-                )
-
-                val pageInfo = PdfDocument.PageInfo.Builder(pageW, pageH, pageIndex + 1).create()
-                val page = pdfDocument.startPage(pageInfo)
-                val canvas = page.canvas
-                canvas.drawColor(Color.WHITE)
-
-                val slotRects = ImagePdfLayoutEngine.computeSlotRects(
-                    pageW = pageW.toFloat(),
-                    pageH = pageH.toFloat(),
-                    marginPt = margin.marginPt.toFloat(),
-                    gapPt = 12f,
-                    layout = layout,
-                    orientation = orientation
-                )
-
-                val maxEdge = if (layout == ImagePageLayout.SINGLE) 2480 else 1600
-                pageItems.forEachIndexed { slotIdx, item ->
-                    coroutineContext.ensureActive()
-                    val slot = slotRects[slotIdx]
-                    val baseBmp = SafFileHelper.decodeSampledBitmapWithExif(context, item.uri, maxEdge)
-                    val orientedBmp = rotateBitmapIfNeeded(baseBmp, item.rotationDegrees)
-                    try {
-                        val dst = ImagePdfLayoutEngine.computeImageRectInSlot(
-                            srcW = orientedBmp.width,
-                            srcH = orientedBmp.height,
-                            slot = slot,
-                            scaleMode = scaleMode,
-                            alignment = alignment
-                        )
-                        canvas.save()
-                        canvas.clipRect(slot.left, slot.top, slot.right, slot.bottom)
-                        canvas.drawBitmap(
-                            orientedBmp,
-                            null,
-                            RectF(dst.left, dst.top, dst.right, dst.bottom),
-                            null
-                        )
-                        canvas.restore()
-                    } finally {
-                        if (orientedBmp !== baseBmp) {
-                            orientedBmp.recycle()
+                fun launchPrefetchUpTo() {
+                    while (nextToPrefetch < images.size && prefetched.size < prefetchWindow) {
+                        val targetIdx = nextToPrefetch++
+                        val targetItem = images[targetIdx]
+                        prefetched[targetIdx] = async(Dispatchers.Default) {
+                            decodeSem.withPermit {
+                                val baseBmp = SafFileHelper.decodeSampledBitmapWithExif(context, targetItem.uri, maxEdge)
+                                val rotated = rotateBitmapIfNeeded(baseBmp, targetItem.rotationDegrees)
+                                if (rotated !== baseBmp) baseBmp.recycle()
+                                rotated
+                            }
                         }
-                        baseBmp.recycle()
                     }
                 }
 
-                pdfDocument.finishPage(page)
+                launchPrefetchUpTo()
+                var globalImgIdx = 0
+
+                pages.forEachIndexed { pageIndex, pageItems ->
+                    ensureActive()
+                    onProgress(
+                        pageIndex + 1,
+                        totalPages,
+                        "[${pad2(pageIndex + 1)}/${pad2(totalPages)}] Laying out PDF page ${pageIndex + 1} (${pageItems.size} plate(s))..."
+                    )
+
+                    val (refW, refH) = pageItems.first().effectiveDimensions()
+                    val (pageW, pageH) = ImagePdfLayoutEngine.resolvePageDimensionsPt(
+                        refWidthPx = refW,
+                        refHeightPx = refH,
+                        preset = paperPreset,
+                        orientation = orientation
+                    )
+
+                    val pageInfo = PdfDocument.PageInfo.Builder(pageW, pageH, pageIndex + 1).create()
+                    val page = pdfDocument.startPage(pageInfo)
+                    val canvas = page.canvas
+                    canvas.drawColor(Color.WHITE)
+
+                    val slotRects = ImagePdfLayoutEngine.computeSlotRects(
+                        pageW = pageW.toFloat(),
+                        pageH = pageH.toFloat(),
+                        marginPt = margin.marginPt.toFloat(),
+                        gapPt = 12f,
+                        layout = layout,
+                        orientation = orientation
+                    )
+
+                    pageItems.forEachIndexed { slotIdx, _ ->
+                        ensureActive()
+                        val slot = slotRects[slotIdx]
+                        val curIdx = globalImgIdx++
+                        val deferred = prefetched.remove(curIdx)!!
+                        launchPrefetchUpTo()
+                        val orientedBmp = deferred.await()
+                        try {
+                            val dst = ImagePdfLayoutEngine.computeImageRectInSlot(
+                                srcW = orientedBmp.width,
+                                srcH = orientedBmp.height,
+                                slot = slot,
+                                scaleMode = scaleMode,
+                                alignment = alignment
+                            )
+                            canvas.save()
+                            canvas.clipRect(slot.left, slot.top, slot.right, slot.bottom)
+                            canvas.drawBitmap(
+                                orientedBmp,
+                                null,
+                                RectF(dst.left, dst.top, dst.right, dst.bottom),
+                                null
+                            )
+                            canvas.restore()
+                        } finally {
+                            orientedBmp.recycle()
+                        }
+                    }
+
+                    pdfDocument.finishPage(page)
+                }
             }
 
             context.contentResolver.openOutputStream(outputUri)?.use { out ->
-                pdfDocument.writeTo(out)
+                BufferedOutputStream(out, 65536).use { buffered ->
+                    pdfDocument.writeTo(buffered)
+                    buffered.flush()
+                }
             } ?: error("Unable to open PDF output stream.")
         } finally {
             pdfDocument.close()
@@ -332,13 +419,11 @@ class PdfConversionRepository(private val context: Context) {
         return Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
     }
 
-    private fun renderPageToBytes(
+    private fun renderPageBitmap(
         renderer: PdfRenderer,
         pageIndex: Int,
-        dpi: Int,
-        format: Bitmap.CompressFormat,
-        quality: Int
-    ): ByteArray {
+        dpi: Int
+    ): Bitmap {
         renderer.openPage(pageIndex).use { page ->
             val rawScale = dpi / 72f
             val maxEdge = 4096f
@@ -347,15 +432,23 @@ class PdfConversionRepository(private val context: Context) {
             val targetH = (page.height * safeScale).roundToInt().coerceAtLeast(1)
 
             val bitmap = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-            try {
-                Canvas(bitmap).drawColor(Color.WHITE)
-                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
-                val baos = ByteArrayOutputStream()
-                bitmap.compress(format, quality, baos)
-                return baos.toByteArray()
-            } finally {
-                bitmap.recycle()
-            }
+            Canvas(bitmap).drawColor(Color.WHITE)
+            page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
+            return bitmap
+        }
+    }
+
+    private fun compressAndRecycle(
+        bitmap: Bitmap,
+        format: Bitmap.CompressFormat,
+        quality: Int
+    ): ByteArray {
+        return try {
+            val baos = ByteArrayOutputStream()
+            bitmap.compress(format, quality, baos)
+            baos.toByteArray()
+        } finally {
+            bitmap.recycle()
         }
     }
 

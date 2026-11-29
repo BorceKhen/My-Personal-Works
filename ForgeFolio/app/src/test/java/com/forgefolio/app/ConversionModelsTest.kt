@@ -1,6 +1,7 @@
 package com.forgefolio.app
 
 import com.forgefolio.app.model.DocumentGeometryMath
+import com.forgefolio.app.model.DocxFastScanner
 import com.forgefolio.app.model.ImagePageLayout
 import com.forgefolio.app.model.ImagePdfLayoutEngine
 import com.forgefolio.app.model.ImageScaleMode
@@ -129,5 +130,38 @@ class ConversionModelsTest {
         assertEquals(595.27f, DocumentGeometryMath.parseOoxmlMeasureToPt("210mm")!!, 0.2f)
         assertEquals(72f, DocumentGeometryMath.parseOoxmlMeasureToPt("1in")!!, 0.05f)
         assertEquals(54f, DocumentGeometryMath.parseOoxmlMeasureToPt("1080.0")!!, 0.05f)
+    }
+
+    @Test
+    fun docxFastScannerMatchesPoiParagraphTableAndGeometry() {
+        val baos = ByteArrayOutputStream()
+        XWPFDocument().use { doc ->
+            val sectPr = doc.document.body.addNewSectPr()
+            sectPr.addNewPgSz().apply {
+                w = java.math.BigInteger.valueOf(11906L)
+                h = java.math.BigInteger.valueOf(16838L)
+                orient = org.openxmlformats.schemas.wordprocessingml.x2006.main.STPageOrientation.LANDSCAPE
+            }
+            sectPr.addNewPgMar().apply {
+                top = java.math.BigInteger.valueOf(720L)
+                right = java.math.BigInteger.valueOf(1080L)
+                bottom = java.math.BigInteger.valueOf(720L)
+                left = java.math.BigInteger.valueOf(1440L)
+            }
+            doc.createParagraph().createRun().setText("First paragraph")
+            doc.createParagraph().createRun().setText("Second paragraph")
+            val tbl = doc.createTable(1, 2)
+            tbl.getRow(0).getCell(0).text = "Cell A"
+            doc.write(baos)
+        }
+
+        val scan = DocxFastScanner.scan(ByteArrayInputStream(baos.toByteArray()))!!
+        assertEquals(2, scan.paragraphCount)
+        assertEquals(1, scan.tableCount)
+        assertEquals(841, scan.geometry.widthPt)
+        assertEquals(595, scan.geometry.heightPt)
+        assertEquals(36f, scan.geometry.marginTopPt, 0.1f)
+        assertEquals(54f, scan.geometry.marginRightPt, 0.1f)
+        assertEquals(72f, scan.geometry.marginLeftPt, 0.1f)
     }
 }

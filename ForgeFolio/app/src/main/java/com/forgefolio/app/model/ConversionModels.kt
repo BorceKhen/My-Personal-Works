@@ -482,3 +482,126 @@ object DocumentGeometryMath {
         )
     }
 }
+
+data class DocxScanSummary(
+    val paragraphCount: Int,
+    val tableCount: Int,
+    val imageCount: Int,
+    val geometry: PageGeometrySpec
+)
+
+/**
+ * Fast streaming .docx inspector using ZipInputStream + SAX over word/document.xml,
+ * bypassing XmlBeans DOM and skipping embedded word/fonts blobs.
+ */
+object DocxFastScanner {
+    fun scan(input: java.io.InputStream): DocxScanSummary? {
+        var paras = 0
+        var tables = 0
+        var images = 0
+        var foundDocumentXml = false
+        var geometry = PageGeometrySpec()
+
+        java.util.zip.ZipInputStream(java.io.BufferedInputStream(input, 65536)).use { zis ->
+            var entry = zis.nextEntry
+            while (entry != null) {
+                val name = entry.name
+                if (name.startsWith("word/media/") && !entry.isDirectory) {
+                    images++
+                } else if (name == "word/document.xml") {
+                    foundDocumentXml = true
+                    val spf = javax.xml.parsers.SAXParserFactory.newInstance().apply {
+                        isNamespaceAware = true
+                    }
+                    val parser = spf.newSAXParser()
+                    val nonClosingStream = object : java.io.FilterInputStream(zis) {
+                        override fun close() = Unit
+                    }
+
+                    var tblDepth = 0
+                    var inBody = false
+                    var capturedFirstSectPr = false
+                    var inFirstSectPr = false
+
+                    var rawW: String? = null
+                    var rawH: String? = null
+                    var isLandscape: Boolean? = null
+                    var mTop: String? = null
+                    var mRight: String? = null
+                    var mBottom: String? = null
+                    var mLeft: String? = null
+
+                    fun attrVal(attrs: org.xml.sax.Attributes, key: String): String? {
+                        return attrs.getValue("http://schemas.openxmlformats.org/wordprocessingml/2006/main", key)
+                            ?: attrs.getValue("w:$key")
+                            ?: attrs.getValue(key)
+                    }
+
+                    parser.parse(nonClosingStream, object : org.xml.sax.helpers.DefaultHandler() {
+                        override fun startElement(
+                            uri: String?,
+                            localName: String?,
+                            qName: String?,
+                            attributes: org.xml.sax.Attributes
+                        ) {
+                            val ln = if (!localName.isNullOrEmpty()) localName else (qName ?: "").substringAfter(':')
+                            when (ln) {
+                                "body" -> inBody = true
+                                "tbl" -> if (inBody) {
+                                    if (tblDepth == 0) tables++
+                                    tblDepth++
+                                }
+                                "p" -> if (inBody && tblDepth == 0) {
+                                    paras++
+                                }
+                                "sectPr" -> if (!capturedFirstSectPr) {
+                                    inFirstSectPr = true
+                                }
+                                "pgSz" -> if (inFirstSectPr) {
+                                    rawW = attrVal(attributes, "w")
+                                    rawH = attrVal(attributes, "h")
+                                    val orientStr = attrVal(attributes, "orient")
+                                    if (orientStr != null) {
+                                        isLandscape = orientStr.equals("landscape", ignoreCase = true)
+                                    }
+                                }
+                                "pgMar" -> if (inFirstSectPr) {
+                                    mTop = attrVal(attributes, "top")
+                                    mRight = attrVal(attributes, "right")
+                                    mBottom = attrVal(attributes, "bottom")
+                                    mLeft = attrVal(attributes, "left")
+                                }
+                            }
+                        }
+
+                        override fun endElement(uri: String?, localName: String?, qName: String?) {
+                            val ln = if (!localName.isNullOrEmpty()) localName else (qName ?: "").substringAfter(':')
+                            when (ln) {
+                                "body" -> inBody = false
+                                "tbl" -> if (tblDepth > 0) tblDepth--
+                                "sectPr" -> if (inFirstSectPr) {
+                                    inFirstSectPr = false
+                                    capturedFirstSectPr = true
+                                }
+                            }
+                        }
+                    })
+
+                    if (capturedFirstSectPr) {
+                        geometry = DocumentGeometryMath.resolveDocxSectionGeometryFromPts(
+                            rawWidthPt = DocumentGeometryMath.parseOoxmlMeasureToPt(rawW),
+                            rawHeightPt = DocumentGeometryMath.parseOoxmlMeasureToPt(rawH),
+                            isLandscape = isLandscape,
+                            marginTopPt = DocumentGeometryMath.parseOoxmlMeasureToPt(mTop),
+                            marginRightPt = DocumentGeometryMath.parseOoxmlMeasureToPt(mRight),
+                            marginBottomPt = DocumentGeometryMath.parseOoxmlMeasureToPt(mBottom),
+                            marginLeftPt = DocumentGeometryMath.parseOoxmlMeasureToPt(mLeft)
+                        )
+                    }
+                }
+                entry = zis.nextEntry
+            }
+        }
+        return if (foundDocumentXml) DocxScanSummary(paras, tables, images, geometry) else null
+    }
+}

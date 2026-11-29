@@ -24,6 +24,7 @@ import com.forgefolio.app.model.ConversionResult
 import com.forgefolio.app.model.DocumentGeometryMath
 import com.forgefolio.app.model.DocumentPageFormatMode
 import com.forgefolio.app.model.DocxDocumentInfo
+import com.forgefolio.app.model.DocxFastScanner
 import com.forgefolio.app.model.MarginPreset
 import com.forgefolio.app.model.PageGeometrySpec
 import com.forgefolio.app.model.PageOrientation
@@ -42,7 +43,15 @@ import com.tom_roush.pdfbox.pdmodel.graphics.image.PDImage
 import com.tom_roush.pdfbox.pdmodel.graphics.image.PDImageXObject
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import com.tom_roush.pdfbox.text.TextPosition
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import org.apache.poi.openxml4j.opc.OPCPackage
+import org.apache.poi.openxml4j.opc.PackageAccess
 import org.apache.poi.util.Units
 import org.apache.poi.xwpf.usermodel.BodyElementType
 import org.apache.poi.xwpf.usermodel.IBodyElement
@@ -57,10 +66,18 @@ import org.apache.xmlbeans.XmlObject
 import org.openxmlformats.schemas.wordprocessingml.x2006.main.CTSectPr
 import org.openxmlformats.schemas.wordprocessingml.x2006.main.STBrType
 import org.openxmlformats.schemas.wordprocessingml.x2006.main.STPageOrientation
+import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.math.BigInteger
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.Executors
+import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
 import javax.xml.namespace.QName
 import kotlin.coroutines.coroutineContext
 import kotlin.math.abs
@@ -72,16 +89,18 @@ class WordConversionRepository(private val context: Context) {
 
     fun inspectDocx(uri: Uri): DocxDocumentInfo {
         val (name, size) = SafFileHelper.queryFileMeta(context, uri, "document.docx")
-        var paraCount = 0
-        var tableCount = 0
-        var imageCount = 0
-        var geometry = PageGeometrySpec()
-        context.contentResolver.openInputStream(uri)?.use { stream ->
-            XWPFDocument(stream).use { doc ->
-                paraCount = doc.paragraphs.size
-                tableCount = doc.tables.size
-                imageCount = doc.allPictures.size
-                geometry = extractFirstDocxGeometry(doc)
+        val fastScan = context.contentResolver.openInputStream(uri)?.use { stream ->
+            DocxFastScanner.scan(BufferedInputStream(stream, 65536))
+        } ?: error("Unable to open Word (.docx) file.")
+
+        val resolved = fastScan ?: context.contentResolver.openInputStream(uri)?.use { fallbackStream ->
+            XWPFDocument(fallbackStream).use { doc ->
+                com.forgefolio.app.model.DocxScanSummary(
+                    paragraphCount = doc.paragraphs.size,
+                    tableCount = doc.tables.size,
+                    imageCount = doc.allPictures.size,
+                    geometry = extractFirstDocxGeometry(doc)
+                )
             }
         } ?: error("Unable to open Word (.docx) file.")
 
@@ -89,11 +108,78 @@ class WordConversionRepository(private val context: Context) {
             uri = uri,
             displayName = name,
             sizeBytes = size,
-            paragraphCount = paraCount,
-            tableCount = tableCount,
-            imageCount = imageCount,
-            originalGeometry = geometry
+            paragraphCount = resolved.paragraphCount,
+            tableCount = resolved.tableCount,
+            imageCount = resolved.imageCount,
+            originalGeometry = resolved.geometry
         )
+    }
+
+    /**
+     * For large DOCX archives (>= 1.5 MB), copies entries to a STORE-mode temp zip without
+     * `word/fonts/` obfuscated font blobs and opens via random-access `OPCPackage`.
+     * Cuts heap pressure dramatically and skips ~25+ MB of unused `.odttf` fonts.
+     */
+    private inline fun <T> withOptimizedDocx(
+        uri: Uri,
+        sizeBytes: Long,
+        onOpen: (XWPFDocument) -> T
+    ): T {
+        var tempZip: File? = null
+        try {
+            if (sizeBytes >= 1_500_000L) {
+                val candidate = File.createTempFile("ff_docx_", ".zip", context.cacheDir)
+                var prepared = false
+                try {
+                    context.contentResolver.openInputStream(uri)?.use { rawIn ->
+                        ZipInputStream(BufferedInputStream(rawIn, 65536)).use { zis ->
+                            ZipOutputStream(BufferedOutputStream(FileOutputStream(candidate), 65536)).use { zos ->
+                                zos.setLevel(0)
+                                val buffer = ByteArray(32768)
+                                while (true) {
+                                    val entry = zis.nextEntry ?: break
+                                    val entryName = entry.name
+                                    if (!entryName.startsWith("word/fonts/", ignoreCase = true)) {
+                                        val outEntry = ZipEntry(entryName)
+                                        zos.putNextEntry(outEntry)
+                                        if (!entry.isDirectory) {
+                                            while (true) {
+                                                val read = zis.read(buffer)
+                                                if (read <= 0) break
+                                                zos.write(buffer, 0, read)
+                                            }
+                                        }
+                                        zos.closeEntry()
+                                    }
+                                    zis.closeEntry()
+                                }
+                            }
+                        }
+                    } ?: error("Unable to open Word (.docx) file.")
+                    prepared = true
+                } catch (_: Exception) {
+                    candidate.delete()
+                }
+                if (prepared) {
+                    tempZip = candidate
+                    val pkg = runCatching { OPCPackage.open(candidate, PackageAccess.READ) }.getOrNull()
+                    if (pkg != null) {
+                        return pkg.use { openPkg ->
+                            XWPFDocument(openPkg).use { doc ->
+                                onOpen(doc)
+                            }
+                        }
+                    }
+                }
+            }
+            return context.contentResolver.openInputStream(uri)?.use { input ->
+                XWPFDocument(BufferedInputStream(input, 65536)).use { xwpf ->
+                    onOpen(xwpf)
+                }
+            } ?: error("Unable to open Word (.docx) file.")
+        } finally {
+            tempZip?.delete()
+        }
     }
 
     suspend fun convertDocxToPdf(
@@ -108,10 +194,13 @@ class WordConversionRepository(private val context: Context) {
         var pageIndex = 0
         var embeddedPictureCount = 0
         lateinit var geometryLabel: String
+        val decodeExecutor = Executors.newFixedThreadPool(
+            Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+        )
 
         try {
-            context.contentResolver.openInputStream(docxInfo.uri)?.use { input ->
-                XWPFDocument(input).use { xwpf ->
+            onProgress(0, 1, "Unpacking document structure...")
+            withOptimizedDocx(docxInfo.uri, docxInfo.sizeBytes) { xwpf ->
                     val elements = xwpf.bodyElements
                     val sectionList = collectDocxSections(xwpf, elements)
 
@@ -148,6 +237,7 @@ class WordConversionRepository(private val context: Context) {
 
                     val drawnPictureParts = mutableSetOf<String>()
                     val pictureBytesCache = HashMap<String, ByteArray>()
+                    val pictureBoundsCache = HashMap<String, CachedImageBounds>()
                     val hasAnyDocxPictures = xwpf.allPictures.isNotEmpty()
                     fun getCachedPictureBytes(pData: XWPFPictureData): Pair<String, ByteArray>? {
                         val key = pData.packagePart?.partName?.name
@@ -159,6 +249,11 @@ class WordConversionRepository(private val context: Context) {
                         val finalKey = key ?: "pic_${bytes.contentHashCode()}"
                         pictureBytesCache[finalKey] = bytes
                         return finalKey to bytes
+                    }
+                    fun getCachedPictureBounds(key: String, bytes: ByteArray): CachedImageBounds? {
+                        return pictureBoundsCache[key] ?: decodeBoundsOnly(bytes)?.also {
+                            pictureBoundsCache[key] = it
+                        }
                     }
                     val headerText = xwpf.headerList
                         .mapNotNull { it.text?.trim()?.takeIf { t -> t.isNotEmpty() } }
@@ -304,9 +399,44 @@ class WordConversionRepository(private val context: Context) {
                         availWidthPt: Float,
                         align: ParagraphAlignment
                     ) {
-                        for (spec in specs) {
-                            // 1200 px max (~150-200 DPI for page PDF) avoids slow 16MP Skia PDF re-encoding
-                            val bmp = decodeSampledBytes(spec.data, 1200) ?: continue
+                        if (specs.isEmpty()) return
+                        val prefetched = if (specs.size > 1) {
+                            ArrayList<CompletableFuture<Bitmap?>>(specs.size).apply {
+                                val initialLimit = min(6, specs.size)
+                                for (k in 0 until initialLimit) {
+                                    val s = specs[k]
+                                    val bounds = getCachedPictureBounds(s.partKey, s.data)
+                                    add(
+                                        CompletableFuture.supplyAsync(
+                                            { decodeSampledBytes(s.data, 1200, bounds) },
+                                            decodeExecutor
+                                        )
+                                    )
+                                }
+                            }
+                        } else {
+                            null
+                        }
+                        var nextPrefetchIdx = min(6, specs.size)
+                        for (idx in specs.indices) {
+                            val spec = specs[idx]
+                            val bmp = if (prefetched != null) {
+                                while (nextPrefetchIdx < specs.size && nextPrefetchIdx - idx < 6) {
+                                    val upcoming = specs[nextPrefetchIdx]
+                                    val bounds = getCachedPictureBounds(upcoming.partKey, upcoming.data)
+                                    prefetched.add(
+                                        CompletableFuture.supplyAsync(
+                                            { decodeSampledBytes(upcoming.data, 1200, bounds) },
+                                            decodeExecutor
+                                        )
+                                    )
+                                    nextPrefetchIdx++
+                                }
+                                prefetched[idx].get()
+                            } else {
+                                val bounds = getCachedPictureBounds(spec.partKey, spec.data)
+                                decodeSampledBytes(spec.data, 1200, bounds)
+                            } ?: continue
                             try {
                                 val origWPt = spec.widthPtHint ?: bmp.width.toFloat()
                                 val origHPt = spec.heightPtHint ?: bmp.height.toFloat()
@@ -473,9 +603,9 @@ class WordConversionRepository(private val context: Context) {
                             val cellImgHeights = cellPicturesList.map { pics ->
                                 var sumH = 0f
                                 for (spec in pics) {
-                                    val (bw, bh) = decodeBoundsOnly(spec.data) ?: continue
-                                    val origW = spec.widthPtHint ?: bw.toFloat()
-                                    val origH = spec.heightPtHint ?: bh.toFloat()
+                                    val bounds = getCachedPictureBounds(spec.partKey, spec.data) ?: continue
+                                    val origW = spec.widthPtHint ?: bounds.width.toFloat()
+                                    val origH = spec.heightPtHint ?: bounds.height.toFloat()
                                     val s = min(1f, innerCellW / origW.coerceAtLeast(1f))
                                     sumH += origH * s + 4f
                                 }
@@ -566,13 +696,20 @@ class WordConversionRepository(private val context: Context) {
                     }
 
                     val total = elements.size.coerceAtLeast(1)
+                    val progressStride = when {
+                        total > 600 -> 25
+                        total > 150 -> 10
+                        else -> 1
+                    }
                     elements.forEachIndexed { idx, element ->
                         coroutineContext.ensureActive()
-                        onProgress(
-                            idx + 1,
-                            total,
-                            "[${pad2(idx + 1)}/${pad2(total)}] Typesetting block ${idx + 1}..."
-                        )
+                        if (idx == 0 || (idx + 1) % progressStride == 0 || idx + 1 == total) {
+                            onProgress(
+                                idx + 1,
+                                total,
+                                "[${pad2(idx + 1)}/${pad2(total)}] Typesetting block ${idx + 1}..."
+                            )
+                        }
                         renderBodyElements(listOf(element))
                     }
 
@@ -593,8 +730,7 @@ class WordConversionRepository(private val context: Context) {
                     }
 
                     pdfDoc.finishPage(currentPage)
-                }
-            } ?: error("Unable to open Word (.docx) file.")
+            }
 
             onProgress(1, 1, "Writing PDF & encoding images to storage...")
             context.contentResolver.openOutputStream(outputUri)?.use { out ->
@@ -604,6 +740,7 @@ class WordConversionRepository(private val context: Context) {
                 }
             } ?: error("Unable to open output PDF stream.")
         } finally {
+            decodeExecutor.shutdownNow()
             pdfDoc.close()
         }
 
@@ -693,10 +830,15 @@ class WordConversionRepository(private val context: Context) {
                                     }
                             }
 
-                            // Extract all embedded images + positions on this page (plus resource fallback)
+                            // Extract all embedded images + positions on this page (plus XObject resource fallback)
                             val imageExtractor = PdfImagePlacementExtractor(pdPage, pageH)
                             runCatching { imageExtractor.processPage(pdPage) }
-                            imageExtractor.appendUnvisitedResourceImages(pdPage.resources)
+                            val hasXObjects = runCatching {
+                                pdPage.resources?.xObjectNames?.iterator()?.hasNext() == true
+                            }.getOrDefault(false)
+                            if (hasXObjects) {
+                                imageExtractor.appendUnvisitedResourceImages(pdPage.resources)
+                            }
                             val pageImages = imageExtractor.images
                             extractedImageTotal += pageImages.size
 
@@ -819,94 +961,141 @@ class WordConversionRepository(private val context: Context) {
                     }
                 } ?: error("Unable to open PDF input stream.")
             } else {
-                // Exact Layout Preserved: render each PDF page to high-DPI PNG and embed into Word
+                // Exact Layout Preserved: render PDF pages sequentially on PdfRenderer, compress PNG in parallel
                 val callerContext = coroutineContext
-                SafFileHelper.withSeekablePdfDescriptor(context, pdfInfo.uri) { fd ->
-                    PdfRenderer(fd).use { renderer ->
-                        val total = targetPages.size
-                        var prevGeom: PageGeometrySpec? = null
-                        var lastGeom = customGeom
+                val pdfHandle = SafFileHelper.openSeekablePdfDescriptor(context, pdfInfo.uri)
+                val renderer = PdfRenderer(pdfHandle.descriptor)
+                try {
+                    val total = targetPages.size
+                    var prevGeom: PageGeometrySpec? = null
+                    var lastGeom = customGeom
 
-                        targetPages.forEachIndexed { idx, pageNum ->
-                            callerContext.ensureActive()
-                            onProgress(
-                                idx + 1,
-                                total,
-                                "[${pad2(idx + 1)}/${pad2(total)}] Embedding exact layout page $pageNum @ $renderDpi DPI..."
-                            )
-                            renderer.openPage(pageNum - 1).use { page ->
-                                val scale = min(renderDpi / 72f, min(3200f / page.width, 3200f / page.height))
-                                val bmpW = (page.width * scale).roundToInt().coerceAtLeast(1)
-                                val bmpH = (page.height * scale).roundToInt().coerceAtLeast(1)
-                                val bitmap = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
-                                val pngBytes = try {
-                                    Canvas(bitmap).drawColor(Color.WHITE)
-                                    page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
-                                    ByteArrayOutputStream().also { baos ->
-                                        bitmap.compress(Bitmap.CompressFormat.PNG, 100, baos)
-                                    }.toByteArray()
-                                } finally {
-                                    bitmap.recycle()
-                                }
+                    data class ExactPageTask(
+                        val idx: Int,
+                        val pageNum: Int,
+                        val pageW: Int,
+                        val pageH: Int,
+                        val bitmap: Bitmap,
+                        val pngTask: Deferred<ByteArray>
+                    )
 
-                                val pageGeom = if (formatMode == DocumentPageFormatMode.KEEP_ORIGINAL) {
-                                    PageGeometrySpec(
-                                        widthPt = page.width,
-                                        heightPt = page.height,
-                                        marginTopPt = 0f,
-                                        marginRightPt = 0f,
-                                        marginBottomPt = 0f,
-                                        marginLeftPt = 0f
-                                    )
-                                } else {
-                                    customGeom
-                                }
+                    coroutineScope {
+                        val compressSemaphore = Semaphore(2)
+                        val pending = ArrayDeque<ExactPageTask>(3)
 
-                                if (idx == 0 && formatMode == DocumentPageFormatMode.KEEP_ORIGINAL) {
-                                    appliedFormatSummary = "Exact 1:1 (${page.width} × ${page.height} pt • 0 pt border)"
-                                } else if (idx > 0 && prevGeom != null && formatMode == DocumentPageFormatMode.KEEP_ORIGINAL &&
-                                    sectionGeometryChanged(prevGeom!!, pageGeom)
-                                ) {
-                                    val secPara = outDoc.createParagraph()
-                                    val pPr = secPara.ctp.addNewPPr()
-                                    applySectionGeometry(pPr.addNewSectPr(), prevGeom!!)
-                                } else if (idx > 0) {
-                                    outDoc.createParagraph().isPageBreak = true
-                                }
+                        suspend fun flushOldest() {
+                            val task = pending.removeFirst()
+                            val pngBytes = task.pngTask.await()
 
-                                prevGeom = pageGeom
-                                lastGeom = pageGeom
-
-                                val maxImgWidthPt = (pageGeom.widthPt - pageGeom.marginLeftPt - pageGeom.marginRightPt)
-                                    .toDouble().coerceAtLeast(72.0) - if (formatMode == DocumentPageFormatMode.KEEP_ORIGINAL) 0.5 else 0.0
-                                val maxImgHeightPt = (pageGeom.heightPt - pageGeom.marginTopPt - pageGeom.marginBottomPt)
-                                    .toDouble().coerceAtLeast(72.0) - if (formatMode == DocumentPageFormatMode.KEEP_ORIGINAL) 0.5 else 0.0
-                                val fitScale = min(maxImgWidthPt / page.width, maxImgHeightPt / page.height)
-                                val drawW = page.width * fitScale
-                                val drawH = page.height * fitScale
-
-                                val para = outDoc.createParagraph().apply {
-                                    alignment = ParagraphAlignment.CENTER
-                                    spacingBefore = 0
-                                    spacingAfter = 0
-                                }
-                                para.createRun().addPicture(
-                                    ByteArrayInputStream(pngBytes),
-                                    XWPFDocument.PICTURE_TYPE_PNG,
-                                    "page_$pageNum.png",
-                                    Units.toEMU(drawW),
-                                    Units.toEMU(drawH)
+                            val pageGeom = if (formatMode == DocumentPageFormatMode.KEEP_ORIGINAL) {
+                                PageGeometrySpec(
+                                    widthPt = task.pageW,
+                                    heightPt = task.pageH,
+                                    marginTopPt = 0f,
+                                    marginRightPt = 0f,
+                                    marginBottomPt = 0f,
+                                    marginLeftPt = 0f
                                 )
+                            } else {
+                                customGeom
                             }
+
+                            if (task.idx == 0 && formatMode == DocumentPageFormatMode.KEEP_ORIGINAL) {
+                                appliedFormatSummary = "Exact 1:1 (${task.pageW} × ${task.pageH} pt • 0 pt border)"
+                            } else if (task.idx > 0 && prevGeom != null && formatMode == DocumentPageFormatMode.KEEP_ORIGINAL &&
+                                sectionGeometryChanged(prevGeom!!, pageGeom)
+                            ) {
+                                val secPara = outDoc.createParagraph()
+                                val pPr = secPara.ctp.addNewPPr()
+                                applySectionGeometry(pPr.addNewSectPr(), prevGeom!!)
+                            } else if (task.idx > 0) {
+                                outDoc.createParagraph().isPageBreak = true
+                            }
+
+                            prevGeom = pageGeom
+                            lastGeom = pageGeom
+
+                            val maxImgWidthPt = (pageGeom.widthPt - pageGeom.marginLeftPt - pageGeom.marginRightPt)
+                                .toDouble().coerceAtLeast(72.0) - if (formatMode == DocumentPageFormatMode.KEEP_ORIGINAL) 0.5 else 0.0
+                            val maxImgHeightPt = (pageGeom.heightPt - pageGeom.marginTopPt - pageGeom.marginBottomPt)
+                                .toDouble().coerceAtLeast(72.0) - if (formatMode == DocumentPageFormatMode.KEEP_ORIGINAL) 0.5 else 0.0
+                            val fitScale = min(maxImgWidthPt / task.pageW, maxImgHeightPt / task.pageH)
+                            val drawW = task.pageW * fitScale
+                            val drawH = task.pageH * fitScale
+
+                            val para = outDoc.createParagraph().apply {
+                                alignment = ParagraphAlignment.CENTER
+                                spacingBefore = 0
+                                spacingAfter = 0
+                            }
+                            para.createRun().addPicture(
+                                ByteArrayInputStream(pngBytes),
+                                XWPFDocument.PICTURE_TYPE_PNG,
+                                "page_${task.pageNum}.png",
+                                Units.toEMU(drawW),
+                                Units.toEMU(drawH)
+                            )
                         }
 
-                        val bodySectPr = if (outDoc.document.body.isSetSectPr) {
-                            outDoc.document.body.sectPr
-                        } else {
-                            outDoc.document.body.addNewSectPr()
+                        try {
+                            targetPages.forEachIndexed { idx, pageNum ->
+                                callerContext.ensureActive()
+                                onProgress(
+                                    idx + 1,
+                                    total,
+                                    "[${pad2(idx + 1)}/${pad2(total)}] Embedding exact layout page $pageNum @ $renderDpi DPI..."
+                                )
+                                val (pageW, pageH, bitmap) = renderer.openPage(pageNum - 1).use { page ->
+                                    val pw = page.width
+                                    val ph = page.height
+                                    val scale = min(renderDpi / 72f, min(3200f / pw, 3200f / ph))
+                                    val bmpW = (pw * scale).roundToInt().coerceAtLeast(1)
+                                    val bmpH = (ph * scale).roundToInt().coerceAtLeast(1)
+                                    val bmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
+                                    Canvas(bmp).drawColor(Color.WHITE)
+                                    page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
+                                    Triple(pw, ph, bmp)
+                                }
+
+                                val pngTask = async(Dispatchers.Default) {
+                                    compressSemaphore.withPermit {
+                                        try {
+                                            ByteArrayOutputStream(65536).also { baos ->
+                                                bitmap.compress(Bitmap.CompressFormat.PNG, 100, baos)
+                                            }.toByteArray()
+                                        } finally {
+                                            if (!bitmap.isRecycled) bitmap.recycle()
+                                        }
+                                    }
+                                }
+                                pending.addLast(ExactPageTask(idx, pageNum, pageW, pageH, bitmap, pngTask))
+
+                                while (pending.size >= 2) {
+                                    flushOldest()
+                                }
+                            }
+
+                            while (pending.isNotEmpty()) {
+                                flushOldest()
+                            }
+                        } catch (t: Throwable) {
+                            pending.forEach { task ->
+                                task.pngTask.cancel()
+                                if (!task.bitmap.isRecycled) task.bitmap.recycle()
+                            }
+                            throw t
                         }
-                        applySectionGeometry(bodySectPr, lastGeom)
                     }
+
+                    val bodySectPr = if (outDoc.document.body.isSetSectPr) {
+                        outDoc.document.body.sectPr
+                    } else {
+                        outDoc.document.body.addNewSectPr()
+                    }
+                    applySectionGeometry(bodySectPr, lastGeom)
+                } finally {
+                    runCatching { renderer.close() }
+                    pdfHandle.close()
                 }
             }
 
@@ -1294,19 +1483,37 @@ class WordConversionRepository(private val context: Context) {
         override fun shadingFill(shadingName: COSName?) = Unit
     }
 
-    private fun decodeBoundsOnly(bytes: ByteArray): Pair<Int, Int>? {
+    private data class CachedImageBounds(
+        val width: Int,
+        val height: Int,
+        val mimeType: String?
+    )
+
+    private fun decodeBoundsOnly(bytes: ByteArray): CachedImageBounds? {
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
-        return if (opts.outWidth > 0 && opts.outHeight > 0) opts.outWidth to opts.outHeight else null
+        return if (opts.outWidth > 0 && opts.outHeight > 0) {
+            CachedImageBounds(opts.outWidth, opts.outHeight, opts.outMimeType)
+        } else {
+            null
+        }
     }
 
-    private fun decodeSampledBytes(bytes: ByteArray, maxDim: Int): Bitmap? {
-        val bounds = decodeBoundsOnly(bytes) ?: return null
+    private fun decodeSampledBytes(
+        bytes: ByteArray,
+        maxDim: Int,
+        precomputedBounds: CachedImageBounds? = null
+    ): Bitmap? {
+        val bounds = precomputedBounds ?: decodeBoundsOnly(bytes) ?: return null
         var sample = 1
-        while (bounds.first / (sample * 2) >= maxDim || bounds.second / (sample * 2) >= maxDim) {
+        while (bounds.width / (sample * 2) >= maxDim || bounds.height / (sample * 2) >= maxDim) {
             sample *= 2
         }
-        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        val useRgb565 = bounds.mimeType.equals("image/jpeg", ignoreCase = true)
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = if (useRgb565) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
+        }
         val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
         val scaled = downscaleBitmapIfLarge(decoded, maxDim)
         if (scaled !== decoded) decoded.recycle()

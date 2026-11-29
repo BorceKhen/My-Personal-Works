@@ -38,21 +38,26 @@ object SafFileHelper {
         return displayName to sizeBytes
     }
 
+    class SeekablePdfHandle(
+        val descriptor: ParcelFileDescriptor,
+        private val tempFile: File?
+    ) : java.io.Closeable {
+        override fun close() {
+            runCatching { descriptor.close() }
+            tempFile?.delete()
+        }
+    }
+
     /**
-     * Opens a seekable ParcelFileDescriptor for PdfRenderer. If the SAF provider
-     * returns a non-seekable pipe, copies the stream into a temporary cache file first.
+     * Opens a seekable ParcelFileDescriptor for PdfRenderer, copying non-seekable
+     * SAF pipe streams into a temporary cache file that is removed when [SeekablePdfHandle.close] runs.
      */
-    fun withSeekablePdfDescriptor(
-        context: Context,
-        uri: Uri,
-        block: (ParcelFileDescriptor) -> Unit
-    ) {
+    fun openSeekablePdfDescriptor(context: Context, uri: Uri): SeekablePdfHandle {
         val direct = context.contentResolver.openFileDescriptor(uri, "r")
         if (direct != null) {
             val isSeekable = runCatching { direct.statSize >= 0 }.getOrDefault(false)
             if (isSeekable) {
-                direct.use(block)
-                return
+                return SeekablePdfHandle(direct, null)
             }
             direct.close()
         }
@@ -64,9 +69,25 @@ object SafFileHelper {
                     input.copyTo(output)
                 }
             } ?: error("Unable to open PDF stream.")
-            ParcelFileDescriptor.open(tempFile, ParcelFileDescriptor.MODE_READ_ONLY).use(block)
-        } finally {
+            val fd = ParcelFileDescriptor.open(tempFile, ParcelFileDescriptor.MODE_READ_ONLY)
+            return SeekablePdfHandle(fd, tempFile)
+        } catch (t: Throwable) {
             tempFile.delete()
+            throw t
+        }
+    }
+
+    /**
+     * Opens a seekable ParcelFileDescriptor for PdfRenderer. If the SAF provider
+     * returns a non-seekable pipe, copies the stream into a temporary cache file first.
+     */
+    fun withSeekablePdfDescriptor(
+        context: Context,
+        uri: Uri,
+        block: (ParcelFileDescriptor) -> Unit
+    ) {
+        openSeekablePdfDescriptor(context, uri).use { handle ->
+            block(handle.descriptor)
         }
     }
 
@@ -100,7 +121,11 @@ object SafFileHelper {
 
         val decodeOpts = BitmapFactory.Options().apply {
             inSampleSize = sampleSize
-            inPreferredConfig = Bitmap.Config.ARGB_8888
+            inPreferredConfig = if (boundsOpts.outMimeType == "image/jpeg") {
+                Bitmap.Config.RGB_565
+            } else {
+                Bitmap.Config.ARGB_8888
+            }
         }
         val decoded = context.contentResolver.openInputStream(uri)?.use { stream ->
             BitmapFactory.decodeStream(stream, null, decodeOpts)
