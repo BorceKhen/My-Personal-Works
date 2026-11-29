@@ -132,6 +132,7 @@ data class DocxDocumentInfo(
     val sizeBytes: Long,
     val paragraphCount: Int,
     val tableCount: Int,
+    val imageCount: Int = 0,
     val originalGeometry: PageGeometrySpec = PageGeometrySpec()
 )
 

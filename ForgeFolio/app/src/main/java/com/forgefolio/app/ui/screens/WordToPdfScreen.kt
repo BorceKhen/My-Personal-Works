@@ -89,7 +89,7 @@ fun WordToPdfScreen(
                 Spacer(modifier = Modifier.height(12.dp))
                 DocCalloutBanner(
                     title = info.displayName,
-                    body = "SIZE: ${PageRangeParser.formatBytes(info.sizeBytes)} • PARAGRAPHS: ${info.paragraphCount} • TABLES: ${info.tableCount}\nSOURCE FORMAT: ${info.originalGeometry.summaryBadge()}",
+                    body = "SIZE: ${PageRangeParser.formatBytes(info.sizeBytes)} • PARAGRAPHS: ${info.paragraphCount} • TABLES: ${info.tableCount} • IMAGES: ${info.imageCount}\nSOURCE FORMAT: ${info.originalGeometry.summaryBadge()}",
                     accentColor = colors.brassFoilGold
                 )
             }
