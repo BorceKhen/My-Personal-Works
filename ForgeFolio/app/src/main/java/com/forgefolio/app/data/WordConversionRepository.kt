@@ -32,10 +32,14 @@ import com.forgefolio.app.model.PaperSizePreset
 import com.forgefolio.app.model.PdfDocumentInfo
 import com.forgefolio.app.model.PdfToWordMode
 import com.tom_roush.pdfbox.contentstream.PDFGraphicsStreamEngine
+import com.tom_roush.pdfbox.cos.COSBase
 import com.tom_roush.pdfbox.cos.COSName
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPage
+import com.tom_roush.pdfbox.pdmodel.PDResources
+import com.tom_roush.pdfbox.pdmodel.graphics.form.PDFormXObject
 import com.tom_roush.pdfbox.pdmodel.graphics.image.PDImage
+import com.tom_roush.pdfbox.pdmodel.graphics.image.PDImageXObject
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import com.tom_roush.pdfbox.text.TextPosition
 import kotlinx.coroutines.ensureActive
@@ -45,13 +49,18 @@ import org.apache.poi.xwpf.usermodel.IBodyElement
 import org.apache.poi.xwpf.usermodel.ParagraphAlignment
 import org.apache.poi.xwpf.usermodel.XWPFDocument
 import org.apache.poi.xwpf.usermodel.XWPFParagraph
-import org.apache.poi.xwpf.usermodel.XWPFPicture
+import org.apache.poi.xwpf.usermodel.XWPFPictureData
+import org.apache.poi.xwpf.usermodel.XWPFSDT
 import org.apache.poi.xwpf.usermodel.XWPFTable
+import org.apache.xmlbeans.XmlCursor
+import org.apache.xmlbeans.XmlObject
 import org.openxmlformats.schemas.wordprocessingml.x2006.main.CTSectPr
+import org.openxmlformats.schemas.wordprocessingml.x2006.main.STBrType
 import org.openxmlformats.schemas.wordprocessingml.x2006.main.STPageOrientation
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.math.BigInteger
+import javax.xml.namespace.QName
 import kotlin.coroutines.coroutineContext
 import kotlin.math.abs
 import kotlin.math.max
@@ -131,18 +140,24 @@ class WordConversionRepository(private val context: Context) {
                         "${paperPreset.label} (${marginPreset.label})"
                     }
 
+                    @Suppress("DEPRECATION")
                     val docDefaultFontPt = runCatching {
                         xwpf.styles?.defaultRunStyle?.fontSize?.takeIf { it in 6..72 }
                     }.getOrNull() ?: 11
 
-                    pageIndex = 1
-                    var currentPage = pdfDoc.startPage(
-                        PdfDocument.PageInfo.Builder(activeGeom.widthPt, activeGeom.heightPt, pageIndex).create()
-                    )
-                    var canvas = currentPage.canvas
-                    canvas.drawColor(Color.WHITE)
-                    var cursorY = activeGeom.marginTopPt
+                    val drawnPictureParts = mutableSetOf<String>()
+                    val headerText = xwpf.headerList
+                        .mapNotNull { it.text?.trim()?.takeIf { t -> t.isNotEmpty() } }
+                        .joinToString(" • ")
+                    val footerText = xwpf.footerList
+                        .mapNotNull { it.text?.trim()?.takeIf { t -> t.isNotEmpty() } }
+                        .joinToString(" • ")
 
+                    val headerFooterPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                        color = Color.parseColor("#52525B")
+                        textSize = 9f
+                        typeface = Typeface.SERIF
+                    }
                     val basePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                         color = Color.parseColor("#18181B")
                         textSize = docDefaultFontPt.toFloat()
@@ -161,6 +176,43 @@ class WordConversionRepository(private val context: Context) {
                         .coerceAtLeast(72f)
                     fun bottomLimit() = activeGeom.heightPt - activeGeom.marginBottomPt
 
+                    fun drawHeaderFooterOnPage(canvas: Canvas) {
+                        val cw = contentWidth()
+                        if (headerText.isNotEmpty() && activeGeom.marginTopPt >= 16f) {
+                            val hl = StaticLayout.Builder.obtain(
+                                headerText, 0, headerText.length, headerFooterPaint, cw
+                            ).setAlignment(Layout.Alignment.ALIGN_NORMAL).build()
+                            canvas.save()
+                            val hy = (activeGeom.marginTopPt - hl.height - 4f).coerceAtLeast(6f)
+                            canvas.translate(activeGeom.marginLeftPt, hy)
+                            canvas.clipRect(0f, 0f, cw.toFloat(), (activeGeom.marginTopPt - 4f).coerceAtLeast(10f))
+                            hl.draw(canvas)
+                            canvas.restore()
+                        }
+                        if (footerText.isNotEmpty() && activeGeom.marginBottomPt >= 16f) {
+                            val fl = StaticLayout.Builder.obtain(
+                                footerText, 0, footerText.length, headerFooterPaint, cw
+                            ).setAlignment(Layout.Alignment.ALIGN_CENTER).build()
+                            canvas.save()
+                            val fy = (activeGeom.heightPt - activeGeom.marginBottomPt + 4f)
+                                .coerceAtMost(activeGeom.heightPt - fl.height.toFloat() - 4f)
+                                .coerceAtLeast(activeGeom.heightPt - activeGeom.marginBottomPt)
+                            canvas.translate(activeGeom.marginLeftPt, fy)
+                            canvas.clipRect(0f, 0f, cw.toFloat(), (activeGeom.marginBottomPt - 4f).coerceAtLeast(10f))
+                            fl.draw(canvas)
+                            canvas.restore()
+                        }
+                    }
+
+                    pageIndex = 1
+                    var currentPage = pdfDoc.startPage(
+                        PdfDocument.PageInfo.Builder(activeGeom.widthPt, activeGeom.heightPt, pageIndex).create()
+                    )
+                    var canvas = currentPage.canvas
+                    canvas.drawColor(Color.WHITE)
+                    drawHeaderFooterOnPage(canvas)
+                    var cursorY = activeGeom.marginTopPt
+
                     fun startNewPage(nextGeom: PageGeometrySpec = activeGeom) {
                         pdfDoc.finishPage(currentPage)
                         activeGeom = nextGeom
@@ -170,24 +222,57 @@ class WordConversionRepository(private val context: Context) {
                         )
                         canvas = currentPage.canvas
                         canvas.drawColor(Color.WHITE)
+                        drawHeaderFooterOnPage(canvas)
                         cursorY = activeGeom.marginTopPt
                     }
 
-                    fun drawEmbeddedPictures(
-                        pictures: List<XWPFPicture>,
+                    data class PictureRenderSpec(
+                        val data: ByteArray,
+                        val partKey: String,
+                        val widthPtHint: Float?,
+                        val heightPtHint: Float?
+                    )
+
+                    fun collectParagraphPictures(para: XWPFParagraph): List<PictureRenderSpec> {
+                        val collected = mutableListOf<PictureRenderSpec>()
+                        val seenInPara = mutableSetOf<String>()
+
+                        para.runs.flatMap { it.embeddedPictures }.forEach { pic ->
+                            val pData = pic.pictureData ?: return@forEach
+                            val bytes = pData.data ?: return@forEach
+                            val key = pData.packagePart?.partName?.name ?: "pic_${bytes.contentHashCode()}"
+                            val ext = runCatching { pic.ctPicture?.spPr?.xfrm?.ext }.getOrNull()
+                            val wPt = ext?.cx?.takeIf { it > 0L }?.let { Units.toPoints(it).toFloat() }
+                            val hPt = ext?.cy?.takeIf { it > 0L }?.let { Units.toPoints(it).toFloat() }
+                            collected.add(PictureRenderSpec(bytes, key, wPt, hPt))
+                            seenInPara.add(key)
+                        }
+
+                        // Also scan XML relationships in <mc:AlternateContent>, VML <v:imagedata>, or anchors
+                        val xmlIds = extractXmlRelationshipIds(para.ctp)
+                        for (rId in xmlIds) {
+                            val pData = xwpf.getPictureDataByID(rId) ?: continue
+                            val bytes = pData.data ?: continue
+                            val key = pData.packagePart?.partName?.name ?: "rel_$rId"
+                            if (key !in seenInPara) {
+                                collected.add(PictureRenderSpec(bytes, key, null, null))
+                                seenInPara.add(key)
+                            }
+                        }
+                        return collected
+                    }
+
+                    fun drawPictureSpecs(
+                        specs: List<PictureRenderSpec>,
                         xStartPt: Float,
                         availWidthPt: Float,
                         align: ParagraphAlignment
                     ) {
-                        for (pic in pictures) {
-                            val bytes = pic.pictureData?.data ?: continue
-                            val bmp = decodeSampledBytes(bytes, 2048) ?: continue
+                        for (spec in specs) {
+                            val bmp = decodeSampledBytes(spec.data, 2048) ?: continue
                             try {
-                                val ext = runCatching { pic.ctPicture?.spPr?.xfrm?.ext }.getOrNull()
-                                val origWPt = ext?.cx?.takeIf { it > 0L }?.let { Units.toPoints(it).toFloat() }
-                                    ?: bmp.width.toFloat()
-                                val origHPt = ext?.cy?.takeIf { it > 0L }?.let { Units.toPoints(it).toFloat() }
-                                    ?: bmp.height.toFloat()
+                                val origWPt = spec.widthPtHint ?: bmp.width.toFloat()
+                                val origHPt = spec.heightPtHint ?: bmp.height.toFloat()
 
                                 val maxH = contentHeight()
                                 val fitScale = min(
@@ -200,7 +285,6 @@ class WordConversionRepository(private val context: Context) {
                                 if (cursorY + drawH > bottomLimit() && cursorY > activeGeom.marginTopPt + 4f) {
                                     startNewPage()
                                 }
-                                // Re-clamp height against possibly updated section height
                                 val safeH = min(drawH, contentHeight())
                                 val safeW = drawW * (safeH / drawH.coerceAtLeast(1f))
 
@@ -216,6 +300,7 @@ class WordConversionRepository(private val context: Context) {
                                     bitmapPaint
                                 )
                                 cursorY += safeH + 4f
+                                drawnPictureParts.add(spec.partKey)
                                 embeddedPictureCount++
                             } finally {
                                 bmp.recycle()
@@ -223,9 +308,226 @@ class WordConversionRepository(private val context: Context) {
                         }
                     }
 
-                    val total = elements.size.coerceAtLeast(1)
+                    val listCounters = mutableMapOf<String, Int>()
                     var currentSectionIdx = 0
 
+                    fun renderParagraph(para: XWPFParagraph, isLastElement: Boolean) {
+                        val spannable = buildParagraphSpannable(para, docDefaultFontPt, listCounters)
+                        val pictures = collectParagraphPictures(para)
+                        val textBoxStrings = extractTextBoxParagraphs(para.ctp)
+                        val hasManualPageBreak = para.runs.any { run ->
+                            run.ctr?.brList?.any { it.type == STBrType.PAGE } == true
+                        }
+
+                        val extraBefore = if (formatMode == DocumentPageFormatMode.KEEP_ORIGINAL && para.spacingBefore > 0) {
+                            (para.spacingBefore / 20f).coerceIn(0f, 36f)
+                        } else {
+                            0f
+                        }
+                        val extraAfter = if (formatMode == DocumentPageFormatMode.KEEP_ORIGINAL && para.spacingAfter >= 0) {
+                            (para.spacingAfter / 20f).coerceIn(0f, 36f)
+                        } else {
+                            6f
+                        }
+                        val cW = contentWidth()
+                        val leftIndent = if (formatMode == DocumentPageFormatMode.KEEP_ORIGINAL && para.indentationLeft > 0) {
+                            (para.indentationLeft / 20f).coerceIn(0f, cW * 0.45f)
+                        } else {
+                            0f
+                        }
+                        val paraContentW = (cW - leftIndent.toInt()).coerceAtLeast(48)
+
+                        if (spannable.isNotEmpty()) {
+                            cursorY += extraBefore
+                            val alignment = when (para.alignment) {
+                                ParagraphAlignment.CENTER -> Layout.Alignment.ALIGN_CENTER
+                                ParagraphAlignment.RIGHT -> Layout.Alignment.ALIGN_OPPOSITE
+                                else -> Layout.Alignment.ALIGN_NORMAL
+                            }
+                            val layout = StaticLayout.Builder.obtain(
+                                spannable, 0, spannable.length, basePaint, paraContentW
+                            )
+                                .setAlignment(alignment)
+                                .setLineSpacing(2f, 1.15f)
+                                .setIncludePad(false)
+                                .build()
+
+                            for (line in 0 until layout.lineCount) {
+                                val lineTop = layout.getLineTop(line)
+                                val lineBottom = layout.getLineBottom(line)
+                                val lineHeight = (lineBottom - lineTop).toFloat()
+                                if (cursorY + lineHeight > bottomLimit()) {
+                                    startNewPage()
+                                }
+                                canvas.save()
+                                canvas.translate(activeGeom.marginLeftPt + leftIndent, cursorY - lineTop)
+                                canvas.clipRect(0, lineTop, paraContentW, lineBottom)
+                                layout.draw(canvas)
+                                canvas.restore()
+                                cursorY += lineHeight
+                            }
+                            cursorY += if (pictures.isNotEmpty() || textBoxStrings.isNotEmpty()) 4f else extraAfter
+                        } else if (pictures.isEmpty() && textBoxStrings.isEmpty()) {
+                            cursorY += 10f
+                            if (cursorY > bottomLimit()) startNewPage()
+                        }
+
+                        if (textBoxStrings.isNotEmpty()) {
+                            for (tbText in textBoxStrings) {
+                                val tbLayout = StaticLayout.Builder.obtain(
+                                    tbText, 0, tbText.length, basePaint, paraContentW
+                                ).setLineSpacing(2f, 1.15f).setIncludePad(false).build()
+                                for (line in 0 until tbLayout.lineCount) {
+                                    val lt = tbLayout.getLineTop(line)
+                                    val lb = tbLayout.getLineBottom(line)
+                                    val lh = (lb - lt).toFloat()
+                                    if (cursorY + lh > bottomLimit()) startNewPage()
+                                    canvas.save()
+                                    canvas.translate(activeGeom.marginLeftPt + leftIndent, cursorY - lt)
+                                    canvas.clipRect(0, lt, paraContentW, lb)
+                                    tbLayout.draw(canvas)
+                                    canvas.restore()
+                                    cursorY += lh
+                                }
+                                cursorY += 4f
+                            }
+                        }
+
+                        if (pictures.isNotEmpty()) {
+                            if (spannable.isEmpty() && textBoxStrings.isEmpty()) cursorY += extraBefore
+                            drawPictureSpecs(
+                                specs = pictures,
+                                xStartPt = activeGeom.marginLeftPt + leftIndent,
+                                availWidthPt = paraContentW.toFloat(),
+                                align = para.alignment
+                            )
+                            cursorY += extraAfter
+                        }
+
+                        val paraHasSectPr = para.ctp?.pPr?.isSetSectPr == true
+                        if (formatMode == DocumentPageFormatMode.KEEP_ORIGINAL && paraHasSectPr && !isLastElement) {
+                            currentSectionIdx++
+                            val nextGeom = sectionList.getOrNull(currentSectionIdx) ?: activeGeom
+                            startNewPage(nextGeom)
+                        } else if (hasManualPageBreak && !isLastElement) {
+                            startNewPage()
+                        }
+                    }
+
+                    fun renderTable(table: XWPFTable) {
+                        val cW = contentWidth()
+                        for (row in table.rows) {
+                            val cells = row.tableCells
+                            if (cells.isEmpty()) continue
+                            val colW = (cW / cells.size).coerceAtLeast(36)
+                            val cellPadding = 6f
+                            val innerCellW = (colW - cellPadding * 2).coerceAtLeast(16f)
+
+                            val cellLayouts = cells.map { cell ->
+                                val txt = cell.textRecursively?.ifBlank { cell.text.orEmpty() } ?: cell.text.orEmpty()
+                                StaticLayout.Builder.obtain(
+                                    txt, 0, txt.length, basePaint, innerCellW.toInt().coerceAtLeast(16)
+                                ).build()
+                            }
+                            val cellPicturesList = cells.map { cell ->
+                                cell.paragraphs.flatMap { p -> collectParagraphPictures(p) }
+                            }
+                            val cellImgHeights = cellPicturesList.map { pics ->
+                                var sumH = 0f
+                                for (spec in pics) {
+                                    val (bw, bh) = decodeBoundsOnly(spec.data) ?: continue
+                                    val origW = spec.widthPtHint ?: bw.toFloat()
+                                    val origH = spec.heightPtHint ?: bh.toFloat()
+                                    val s = min(1f, innerCellW / origW.coerceAtLeast(1f))
+                                    sumH += origH * s + 4f
+                                }
+                                sumH
+                            }
+
+                            val rowContentH = cells.indices.maxOfOrNull { colIdx ->
+                                val txtH = cellLayouts[colIdx].height.toFloat()
+                                val imgH = cellImgHeights[colIdx]
+                                if (imgH > 0f && txtH > 0f) txtH + 4f + imgH else max(txtH, imgH)
+                            } ?: 14f
+                            val rowHeight = rowContentH + cellPadding * 2
+
+                            if (cursorY + rowHeight > bottomLimit() && cursorY > activeGeom.marginTopPt + 4f) {
+                                startNewPage()
+                            }
+                            cells.forEachIndexed { colIdx, _ ->
+                                val cellLeft = activeGeom.marginLeftPt + colIdx * colW
+                                canvas.drawRect(
+                                    cellLeft, cursorY, cellLeft + colW, cursorY + rowHeight, borderPaint
+                                )
+                                canvas.save()
+                                canvas.translate(cellLeft + cellPadding, cursorY + cellPadding)
+                                cellLayouts[colIdx].draw(canvas)
+                                canvas.restore()
+
+                                val pics = cellPicturesList[colIdx]
+                                if (pics.isNotEmpty()) {
+                                    val txtH = cellLayouts[colIdx].height.toFloat()
+                                    var imgY = cursorY + cellPadding + if (txtH > 0f) txtH + 4f else 0f
+                                    for (spec in pics) {
+                                        val bmp = decodeSampledBytes(spec.data, 1024) ?: continue
+                                        try {
+                                            val origW = spec.widthPtHint ?: bmp.width.toFloat()
+                                            val origH = spec.heightPtHint ?: bmp.height.toFloat()
+                                            val s = min(1f, innerCellW / origW.coerceAtLeast(1f))
+                                            val dw = origW * s
+                                            val dh = origH * s
+                                            val dx = cellLeft + cellPadding + (innerCellW - dw) / 2f
+                                            canvas.drawBitmap(bmp, null, RectF(dx, imgY, dx + dw, imgY + dh), bitmapPaint)
+                                            imgY += dh + 4f
+                                            drawnPictureParts.add(spec.partKey)
+                                            embeddedPictureCount++
+                                        } finally {
+                                            bmp.recycle()
+                                        }
+                                    }
+                                }
+                            }
+                            cursorY += rowHeight
+                        }
+                        cursorY += 8f
+                    }
+
+                    fun renderBodyElements(list: List<IBodyElement>) {
+                        list.forEachIndexed { idx, element ->
+                            when (element.elementType) {
+                                BodyElementType.PARAGRAPH -> renderParagraph(
+                                    element as XWPFParagraph,
+                                    isLastElement = (list === elements && idx == list.lastIndex)
+                                )
+                                BodyElementType.TABLE -> renderTable(element as XWPFTable)
+                                BodyElementType.CONTENTCONTROL -> {
+                                    val sdt = element as XWPFSDT
+                                    val sdtText = sdt.content?.text.orEmpty()
+                                    if (sdtText.isNotBlank()) {
+                                        val l = StaticLayout.Builder.obtain(
+                                            sdtText, 0, sdtText.length, basePaint, contentWidth()
+                                        ).setLineSpacing(2f, 1.15f).setIncludePad(false).build()
+                                        for (line in 0 until l.lineCount) {
+                                            val lt = l.getLineTop(line)
+                                            val lb = l.getLineBottom(line)
+                                            val lh = (lb - lt).toFloat()
+                                            if (cursorY + lh > bottomLimit()) startNewPage()
+                                            canvas.save()
+                                            canvas.translate(activeGeom.marginLeftPt, cursorY - lt)
+                                            canvas.clipRect(0, lt, contentWidth(), lb)
+                                            l.draw(canvas)
+                                            canvas.restore()
+                                            cursorY += lh
+                                        }
+                                        cursorY += 6f
+                                    }
+                                }
+                                else -> Unit
+                            }
+                        }
+                    }
+
+                    val total = elements.size.coerceAtLeast(1)
                     elements.forEachIndexed { idx, element ->
                         coroutineContext.ensureActive()
                         onProgress(
@@ -233,183 +535,22 @@ class WordConversionRepository(private val context: Context) {
                             total,
                             "[${pad2(idx + 1)}/${pad2(total)}] Typesetting block ${idx + 1}..."
                         )
+                        renderBodyElements(listOf(element))
+                    }
 
-                        when (element.elementType) {
-                            BodyElementType.PARAGRAPH -> {
-                                val para = element as XWPFParagraph
-                                val spannable = buildParagraphSpannable(para, docDefaultFontPt)
-                                val pictures = para.runs.flatMap { it.embeddedPictures }
-
-                                val extraBefore = if (formatMode == DocumentPageFormatMode.KEEP_ORIGINAL && para.spacingBefore > 0) {
-                                    (para.spacingBefore / 20f).coerceIn(0f, 36f)
-                                } else {
-                                    0f
-                                }
-                                val extraAfter = if (formatMode == DocumentPageFormatMode.KEEP_ORIGINAL && para.spacingAfter >= 0) {
-                                    (para.spacingAfter / 20f).coerceIn(0f, 36f)
-                                } else {
-                                    6f
-                                }
-                                val cW = contentWidth()
-                                val leftIndent = if (formatMode == DocumentPageFormatMode.KEEP_ORIGINAL && para.indentationLeft > 0) {
-                                    (para.indentationLeft / 20f).coerceIn(0f, cW * 0.45f)
-                                } else {
-                                    0f
-                                }
-                                val paraContentW = (cW - leftIndent.toInt()).coerceAtLeast(48)
-
-                                if (spannable.isNotEmpty()) {
-                                    cursorY += extraBefore
-                                    val alignment = when (para.alignment) {
-                                        ParagraphAlignment.CENTER -> Layout.Alignment.ALIGN_CENTER
-                                        ParagraphAlignment.RIGHT -> Layout.Alignment.ALIGN_OPPOSITE
-                                        else -> Layout.Alignment.ALIGN_NORMAL
-                                    }
-                                    val layout = StaticLayout.Builder.obtain(
-                                        spannable,
-                                        0,
-                                        spannable.length,
-                                        basePaint,
-                                        paraContentW
-                                    )
-                                        .setAlignment(alignment)
-                                        .setLineSpacing(2f, 1.15f)
-                                        .setIncludePad(false)
-                                        .build()
-
-                                    for (line in 0 until layout.lineCount) {
-                                        val lineTop = layout.getLineTop(line)
-                                        val lineBottom = layout.getLineBottom(line)
-                                        val lineHeight = (lineBottom - lineTop).toFloat()
-                                        if (cursorY + lineHeight > bottomLimit()) {
-                                            startNewPage()
-                                        }
-                                        canvas.save()
-                                        canvas.translate(activeGeom.marginLeftPt + leftIndent, cursorY - lineTop)
-                                        canvas.clipRect(0, lineTop, paraContentW, lineBottom)
-                                        layout.draw(canvas)
-                                        canvas.restore()
-                                        cursorY += lineHeight
-                                    }
-                                    cursorY += if (pictures.isNotEmpty()) 4f else extraAfter
-                                } else if (pictures.isEmpty()) {
-                                    cursorY += 10f
-                                    if (cursorY > bottomLimit()) startNewPage()
-                                }
-
-                                if (pictures.isNotEmpty()) {
-                                    if (spannable.isEmpty()) cursorY += extraBefore
-                                    drawEmbeddedPictures(
-                                        pictures = pictures,
-                                        xStartPt = activeGeom.marginLeftPt + leftIndent,
-                                        availWidthPt = paraContentW.toFloat(),
-                                        align = para.alignment
-                                    )
-                                    cursorY += extraAfter
-                                }
-
-                                val paraHasSectPr = para.ctp?.pPr?.isSetSectPr == true
-                                if (formatMode == DocumentPageFormatMode.KEEP_ORIGINAL && paraHasSectPr && idx < elements.lastIndex) {
-                                    currentSectionIdx++
-                                    val nextGeom = sectionList.getOrNull(currentSectionIdx) ?: activeGeom
-                                    startNewPage(nextGeom)
-                                }
-                            }
-
-                            BodyElementType.TABLE -> {
-                                val table = element as XWPFTable
-                                val cW = contentWidth()
-                                for (row in table.rows) {
-                                    val cells = row.tableCells
-                                    if (cells.isEmpty()) continue
-                                    val colW = (cW / cells.size).coerceAtLeast(36)
-                                    val cellPadding = 6f
-                                    val innerCellW = (colW - cellPadding * 2).coerceAtLeast(16f)
-
-                                    val cellLayouts = cells.map { cell ->
-                                        val txt = cell.text ?: ""
-                                        StaticLayout.Builder.obtain(
-                                            txt,
-                                            0,
-                                            txt.length,
-                                            basePaint,
-                                            innerCellW.toInt().coerceAtLeast(16)
-                                        ).build()
-                                    }
-                                    val cellPicturesList = cells.map { cell ->
-                                        cell.paragraphs.flatMap { p -> p.runs.flatMap { r -> r.embeddedPictures } }
-                                    }
-                                    val cellImgHeights = cellPicturesList.map { pics ->
-                                        var sumH = 0f
-                                        for (pic in pics) {
-                                            val data = pic.pictureData?.data ?: continue
-                                            val (bw, bh) = decodeBoundsOnly(data) ?: continue
-                                            val ext = runCatching { pic.ctPicture?.spPr?.xfrm?.ext }.getOrNull()
-                                            val origW = ext?.cx?.takeIf { it > 0L }?.let { Units.toPoints(it).toFloat() } ?: bw.toFloat()
-                                            val origH = ext?.cy?.takeIf { it > 0L }?.let { Units.toPoints(it).toFloat() } ?: bh.toFloat()
-                                            val s = min(1f, innerCellW / origW.coerceAtLeast(1f))
-                                            sumH += origH * s + 4f
-                                        }
-                                        sumH
-                                    }
-
-                                    val rowContentH = cells.indices.maxOfOrNull { colIdx ->
-                                        val txtH = cellLayouts[colIdx].height.toFloat()
-                                        val imgH = cellImgHeights[colIdx]
-                                        if (imgH > 0f && txtH > 0f) txtH + 4f + imgH else max(txtH, imgH)
-                                    } ?: 14f
-                                    val rowHeight = rowContentH + cellPadding * 2
-
-                                    if (cursorY + rowHeight > bottomLimit()) {
-                                        startNewPage()
-                                    }
-                                    cells.forEachIndexed { colIdx, _ ->
-                                        val cellLeft = activeGeom.marginLeftPt + colIdx * colW
-                                        canvas.drawRect(
-                                            cellLeft,
-                                            cursorY,
-                                            cellLeft + colW,
-                                            cursorY + rowHeight,
-                                            borderPaint
-                                        )
-                                        canvas.save()
-                                        canvas.translate(cellLeft + cellPadding, cursorY + cellPadding)
-                                        cellLayouts[colIdx].draw(canvas)
-                                        canvas.restore()
-
-                                        val pics = cellPicturesList[colIdx]
-                                        if (pics.isNotEmpty()) {
-                                            val txtH = cellLayouts[colIdx].height.toFloat()
-                                            var imgY = cursorY + cellPadding + if (txtH > 0f) txtH + 4f else 0f
-                                            for (pic in pics) {
-                                                val data = pic.pictureData?.data ?: continue
-                                                val bmp = decodeSampledBytes(data, 1024) ?: continue
-                                                try {
-                                                    val ext = runCatching { pic.ctPicture?.spPr?.xfrm?.ext }.getOrNull()
-                                                    val origW = ext?.cx?.takeIf { it > 0L }?.let { Units.toPoints(it).toFloat() }
-                                                        ?: bmp.width.toFloat()
-                                                    val origH = ext?.cy?.takeIf { it > 0L }?.let { Units.toPoints(it).toFloat() }
-                                                        ?: bmp.height.toFloat()
-                                                    val s = min(1f, innerCellW / origW.coerceAtLeast(1f))
-                                                    val dw = origW * s
-                                                    val dh = origH * s
-                                                    val dx = cellLeft + cellPadding + (innerCellW - dw) / 2f
-                                                    canvas.drawBitmap(bmp, null, RectF(dx, imgY, dx + dw, imgY + dh), bitmapPaint)
-                                                    imgY += dh + 4f
-                                                    embeddedPictureCount++
-                                                } finally {
-                                                    bmp.recycle()
-                                                }
-                                            }
-                                        }
-                                    }
-                                    cursorY += rowHeight
-                                }
-                                cursorY += 8f
-                            }
-
-                            else -> Unit
-                        }
+                    // Failsafe: ensure any attached header/footer/unreferenced pictures in doc.allPictures are never lost
+                    val unrenderedPictures = xwpf.allPictures.mapNotNull { pData ->
+                        val bytes = pData.data ?: return@mapNotNull null
+                        val key = pData.packagePart?.partName?.name ?: "pic_${bytes.contentHashCode()}"
+                        if (key in drawnPictureParts) null else PictureRenderSpec(bytes, key, null, null)
+                    }
+                    if (unrenderedPictures.isNotEmpty()) {
+                        drawPictureSpecs(
+                            specs = unrenderedPictures,
+                            xStartPt = activeGeom.marginLeftPt,
+                            availWidthPt = contentWidth().toFloat(),
+                            align = ParagraphAlignment.CENTER
+                        )
                     }
 
                     pdfDoc.finishPage(currentPage)
@@ -424,7 +565,7 @@ class WordConversionRepository(private val context: Context) {
         }
 
         val (outName, outSize) = SafFileHelper.queryFileMeta(context, outputUri, "ForgeFolio_Doc.pdf")
-        val mediaSuffix = if (embeddedPictureCount > 0) " • $embeddedPictureCount embedded image(s)" else ""
+        val mediaSuffix = if (embeddedPictureCount > 0) " • $embeddedPictureCount image(s) preserved" else ""
         return ConversionResult(
             uri = outputUri,
             displayName = outName,
@@ -494,21 +635,28 @@ class WordConversionRepository(private val context: Context) {
                             val pageW = if (rot == 90 || rot == 270) rawH else rawW
                             val pageH = if (rot == 90 || rot == 270) rawW else rawH
 
-                            // Extract text lines + glyph bounds + font sizes
+                            // Extract text lines (with word separators + bounds + fonts)
                             val stripper = MarginDetectingTextStripper().apply {
                                 startPage = pageNum
                                 endPage = pageNum
                             }
-                            stripper.getText(pdDoc)
-                            val textLines = stripper.collectLines()
+                            val rawFallbackText = stripper.getText(pdDoc).orEmpty()
+                            val textLines = stripper.collectLines().ifEmpty {
+                                rawFallbackText.replace("\r\n", "\n")
+                                    .split("\n")
+                                    .filter { it.isNotEmpty() }
+                                    .mapIndexed { li, txt ->
+                                        ExtractedTextLine(72f + li * 14f, 11, false, txt)
+                                    }
+                            }
 
-                            // Extract all embedded images + positions on this page
+                            // Extract all embedded images + positions on this page (plus resource fallback)
                             val imageExtractor = PdfImagePlacementExtractor(pdPage, pageH)
                             runCatching { imageExtractor.processPage(pdPage) }
+                            imageExtractor.appendUnvisitedResourceImages(pdPage.resources)
                             val pageImages = imageExtractor.images
                             extractedImageTotal += pageImages.size
 
-                            // Include both text AND image bounds when detecting original PDF margins
                             val combinedMinX = listOfNotNull(
                                 if (stripper.hasText) stripper.minX else null,
                                 pageImages.minOfOrNull { it.leftPt }
@@ -560,7 +708,6 @@ class WordConversionRepository(private val context: Context) {
                             val availH = (pageGeom.heightPt - pageGeom.marginTopPt - pageGeom.marginBottomPt)
                                 .toDouble().coerceAtLeast(72.0)
 
-                            // Interleave text paragraphs and embedded images in vertical top-to-bottom order
                             val combinedBlocks = buildList<PageFlowBlock> {
                                 textLines.forEach { add(TextFlowBlock(it.topYPt, it)) }
                                 pageImages.forEach { add(ImageFlowBlock(it.topPt, it)) }
@@ -728,13 +875,74 @@ class WordConversionRepository(private val context: Context) {
         }
 
         val (outName, outSize) = SafFileHelper.queryFileMeta(context, outputUri, "ForgeFolio_Export.docx")
-        val mediaSuffix = if (extractedImageTotal > 0) " • $extractedImageTotal embedded image(s)" else ""
+        val mediaSuffix = if (extractedImageTotal > 0) " • $extractedImageTotal image(s) preserved" else ""
         return ConversionResult(
             uri = outputUri,
             displayName = outName,
             mimeType = "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             summary = "Converted ${targetPages.size} page(s) (${mode.label}) • $appliedFormatSummary$mediaSuffix • ${PageRangeParser.formatBytes(outSize)}."
         )
+    }
+
+    private fun extractXmlRelationshipIds(xml: XmlObject?): List<String> {
+        if (xml == null) return emptyList()
+        val relNs = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+        val qEmbed = QName(relNs, "embed")
+        val qId = QName(relNs, "id")
+        val ids = linkedSetOf<String>()
+        val cursor = xml.newCursor()
+        try {
+            while (cursor.toNextToken() != XmlCursor.TokenType.NONE) {
+                if (cursor.isStart) {
+                    cursor.getAttributeText(qEmbed)?.takeIf { it.isNotBlank() }?.let { ids.add(it) }
+                    cursor.getAttributeText(qId)?.takeIf { it.isNotBlank() }?.let { ids.add(it) }
+                }
+            }
+        } finally {
+            cursor.dispose()
+        }
+        return ids.toList()
+    }
+
+    private fun extractTextBoxParagraphs(xml: XmlObject?): List<String> {
+        if (xml == null) return emptyList()
+        val result = mutableListOf<String>()
+        val cursor = xml.newCursor()
+        try {
+            var txbxDepth = 0
+            val currentPara = StringBuilder()
+            while (cursor.toNextToken() != XmlCursor.TokenType.NONE) {
+                when {
+                    cursor.isStart -> {
+                        val name = cursor.name?.localPart
+                        if (name == "txbxContent") {
+                            txbxDepth++
+                        } else if (txbxDepth > 0 && name == "p") {
+                            currentPara.setLength(0)
+                        } else if (txbxDepth > 0 && name == "t") {
+                            cursor.textValue?.let { currentPara.append(it) }
+                        } else if (txbxDepth > 0 && name == "br") {
+                            currentPara.append('\n')
+                        } else if (txbxDepth > 0 && name == "tab") {
+                            currentPara.append("    ")
+                        }
+                    }
+                    cursor.isEnd -> {
+                        val name = cursor.name?.localPart
+                        if (txbxDepth > 0 && name == "p") {
+                            val txt = currentPara.toString().trim()
+                            if (txt.isNotEmpty()) result.add(txt)
+                            currentPara.setLength(0)
+                        } else if (name == "txbxContent" && txbxDepth > 0) {
+                            txbxDepth--
+                        }
+                    }
+                }
+            }
+        } finally {
+            cursor.dispose()
+        }
+        return result
     }
 
     private fun extractFirstDocxGeometry(doc: XWPFDocument): PageGeometrySpec {
@@ -871,6 +1079,11 @@ class WordConversionRepository(private val context: Context) {
         private var boldChars = 0
         private var totalChars = 0
 
+        override fun writeWordSeparator() {
+            super.writeWordSeparator()
+            currentLineBuffer.append(wordSeparator ?: " ")
+        }
+
         override fun writeString(text: String?, textPositions: MutableList<TextPosition>?) {
             super.writeString(text, textPositions)
             if (text != null) {
@@ -902,6 +1115,11 @@ class WordConversionRepository(private val context: Context) {
         override fun writeLineSeparator() {
             super.writeLineSeparator()
             flushCurrentLine()
+        }
+
+        override fun writeParagraphEnd() {
+            flushCurrentLine()
+            super.writeParagraphEnd()
         }
 
         override fun endPage(page: PDPage?) {
@@ -936,7 +1154,8 @@ class WordConversionRepository(private val context: Context) {
 
     /**
      * Walks PDF page content stream (and nested Form XObjects) to capture drawn PDImages
-     * together with their CTM-transformed size and top-down page coordinates.
+     * together with their CTM-transformed size and top-down page coordinates, with a
+     * resource-level fallback so no attached image XObject is ever dropped.
      */
     private inner class PdfImagePlacementExtractor(
         pdPage: PDPage,
@@ -944,9 +1163,11 @@ class WordConversionRepository(private val context: Context) {
     ) : PDFGraphicsStreamEngine(pdPage) {
 
         val images = mutableListOf<ExtractedPdfImage>()
+        private val capturedCosObjects = mutableSetOf<COSBase>()
 
         override fun drawImage(pdImage: PDImage?) {
-            if (pdImage == null || images.size >= 40) return
+            if (pdImage == null || images.size >= 250) return
+            pdImage.cosObject?.let { capturedCosObjects.add(it) }
             val ctm = graphicsState?.currentTransformationMatrix ?: return
             val drawW = abs(ctm.scalingFactorX).takeIf { it > 4f } ?: pdImage.width.toFloat().coerceAtLeast(16f)
             val drawH = abs(ctm.scalingFactorY).takeIf { it > 4f } ?: pdImage.height.toFloat().coerceAtLeast(16f)
@@ -954,8 +1175,51 @@ class WordConversionRepository(private val context: Context) {
             val bottomPt = ctm.translateY
             val topPt = (pageHeightPt - bottomPt - drawH).coerceIn(0f, pageHeightPt)
 
-            val rawBmp = runCatching { pdImage.image }.getOrNull() ?: return
-            val pngBytes = try {
+            encodePdfImage(pdImage)?.let { pngBytes ->
+                images.add(
+                    ExtractedPdfImage(
+                        leftPt = leftPt,
+                        topPt = topPt,
+                        drawWidthPt = drawW,
+                        drawHeightPt = drawH,
+                        pngBytes = pngBytes
+                    )
+                )
+            }
+        }
+
+        fun appendUnvisitedResourceImages(resources: PDResources?, depth: Int = 0) {
+            if (resources == null || depth > 4 || images.size >= 250) return
+            for (name in resources.xObjectNames) {
+                val xObj = runCatching { resources.getXObject(name) }.getOrNull() ?: continue
+                when (xObj) {
+                    is PDImageXObject -> {
+                        val cos = xObj.cosObject
+                        if (cos == null || cos !in capturedCosObjects) {
+                            cos?.let { capturedCosObjects.add(it) }
+                            encodePdfImage(xObj)?.let { pngBytes ->
+                                images.add(
+                                    ExtractedPdfImage(
+                                        leftPt = 72f,
+                                        topPt = pageHeightPt,
+                                        drawWidthPt = xObj.width.toFloat().coerceAtLeast(24f),
+                                        drawHeightPt = xObj.height.toFloat().coerceAtLeast(24f),
+                                        pngBytes = pngBytes
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    is PDFormXObject -> {
+                        appendUnvisitedResourceImages(xObj.resources, depth + 1)
+                    }
+                }
+            }
+        }
+
+        private fun encodePdfImage(pdImage: PDImage): ByteArray? {
+            val rawBmp = runCatching { pdImage.image }.getOrNull() ?: return null
+            return try {
                 val scaledBmp = downscaleBitmapIfLarge(rawBmp, 1800)
                 try {
                     ByteArrayOutputStream().also { baos ->
@@ -967,16 +1231,6 @@ class WordConversionRepository(private val context: Context) {
             } finally {
                 rawBmp.recycle()
             }
-
-            images.add(
-                ExtractedPdfImage(
-                    leftPt = leftPt,
-                    topPt = topPt,
-                    drawWidthPt = drawW,
-                    drawHeightPt = drawH,
-                    pngBytes = pngBytes
-                )
-            )
         }
 
         override fun appendRectangle(p0: PointF?, p1: PointF?, p2: PointF?, p3: PointF?) = Unit
@@ -1020,7 +1274,8 @@ class WordConversionRepository(private val context: Context) {
 
     private fun buildParagraphSpannable(
         paragraph: XWPFParagraph,
-        defaultBodySizePt: Int
+        defaultBodySizePt: Int,
+        listCounters: MutableMap<String, Int>
     ): SpannableStringBuilder {
         val builder = SpannableStringBuilder()
         val styleName = paragraph.style.orEmpty()
@@ -1032,6 +1287,29 @@ class WordConversionRepository(private val context: Context) {
             else -> defaultBodySizePt
         }
         val headingBold = defaultSizePt > defaultBodySizePt
+
+        val rawPlain = paragraph.text.orEmpty()
+        if (paragraph.numID != null && rawPlain.isNotBlank()) {
+            val lvl = paragraph.numIlvl?.toInt() ?: 0
+            val fmt = paragraph.numFmt.orEmpty()
+            val indentPrefix = "  ".repeat(lvl.coerceIn(0, 4))
+            val marker = if (fmt.equals("bullet", ignoreCase = true)) {
+                "$indentPrefix• "
+            } else {
+                val key = "${paragraph.numID}_$lvl"
+                val nextIdx = (listCounters[key] ?: 0) + 1
+                listCounters[key] = nextIdx
+                "$indentPrefix$nextIdx. "
+            }
+            val start = builder.length
+            builder.append(marker)
+            builder.setSpan(
+                AbsoluteSizeSpan(defaultSizePt, true),
+                start,
+                builder.length,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+        }
 
         for (run in paragraph.runs) {
             val text = run.text() ?: continue
